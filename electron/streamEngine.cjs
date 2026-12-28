@@ -239,11 +239,19 @@ class StreamEngine extends EventEmitter {
    * Stops outgoing broadcast (drops active OBS ingest session or kills forwarders).
    */
   stopBroadcast() {
+    const cfg = this.getConfig();
     this.stopAllForwarders();
     this.stopBondedPipeline();
-    if (this.isIngestLive) {
-      this.addLog("info", "Broadcast outputs stopped by operator.");
+    this.isIngestLive = false;
+    this.activeStreamPath = null;
+    this.streamStartedAt = null;
+    this.bondedBitrateMbps = 0;
+    this.srtlaPerIpMbps = {};
+    this.srtlaPerIpBytes = {};
+    if (cfg.relay?.host) {
+      this.syncBondedRelayDestinations({ ...cfg, stopSession: true });
     }
+    this.addLog("info", "Broadcast stopped by operator.");
     this.emitState();
   }
 
@@ -534,6 +542,7 @@ class StreamEngine extends EventEmitter {
       destinations: cfg.destinations || [],
       pauseSlate: cfg.pauseSlate || { enabled: false },
       streamKey: this.activeStreamKey || cfg.streamKey || "stream",
+      ...(cfg.stopSession ? { stopSession: true } : {}),
     });
 
     const req = http.request(

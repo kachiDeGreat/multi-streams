@@ -409,7 +409,9 @@ class NetworkMonitor extends EventEmitter {
           ? srtlaIpMbps !== null
             ? srtlaIpMbps
             : liveLinkMbps
-          : this.probedMbpsMap[name] || this.lastLiveMbpsMap?.[name] || liveLinkMbps;
+          : this.probedMbpsMap[name] > 0
+          ? this.probedMbpsMap[name]
+          : this.lastLiveMbpsMap?.[name] || liveLinkMbps;
 
       if (enabled && streamStats.isLive && measuredUploadMbps > 0) {
         if (!this.lastLiveMbpsMap) this.lastLiveMbpsMap = {};
