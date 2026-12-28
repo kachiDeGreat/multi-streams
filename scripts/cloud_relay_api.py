@@ -25,6 +25,7 @@ import urllib.request
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
 API_PORT = 8090
+API_TOKEN = os.environ.get("RELAY_API_TOKEN", "ms_live_9f4c2a8e7b1d6035a9c4e2f8b1d07a3c")
 MEDIAMTX_API = "http://127.0.0.1:9997/v3/paths/list"
 BASE_DIR = "/opt/multi-streams-relay"
 CLIENTS_FILE = os.path.join(BASE_DIR, "clients_state.json")
@@ -390,11 +391,23 @@ class RelayHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps(payload).encode("utf-8"))
 
+    def _authorized(self, qs):
+        if not API_TOKEN:
+            return True
+        auth = (self.headers.get("Authorization") or "").strip()
+        if auth == f"Bearer {API_TOKEN}":
+            return True
+        if qs.get("token", [""])[0] == API_TOKEN:
+            return True
+        return False
+
     def do_OPTIONS(self):
         self._json(200, {"ok": True})
 
     def do_DELETE(self):
-        path, _, cid = self._parse()
+        path, qs, cid = self._parse()
+        if not self._authorized(qs):
+            return self._json(401, {"ok": False, "error": "Unauthorized"})
         if path.startswith("/api/reports/"):
             rep_id = path.split("/api/reports/", 1)[1].strip()
             with lock:
@@ -427,9 +440,13 @@ class RelayHandler(BaseHTTPRequestHandler):
                     },
                 )
         elif path == "/api/reports":
+            if not self._authorized(qs):
+                return self._json(401, {"ok": False, "error": "Unauthorized"})
             with lock:
                 self._json(200, {"ok": True, "reports": load_reports(cid)})
         elif path == "/api/slate/preview":
+            if not self._authorized(qs):
+                return self._json(401, {"ok": False, "error": "Unauthorized"})
             want_custom = qs.get("mode", ["standard"])[0] == "custom"
             _, custom_path = custom_slate_paths(cid)
             target_file = (
@@ -475,7 +492,9 @@ class RelayHandler(BaseHTTPRequestHandler):
             self._json(404, {"ok": False, "error": "Not found"})
 
     def do_POST(self):
-        path, _, qs_cid = self._parse()
+        path, qs, qs_cid = self._parse()
+        if not self._authorized(qs):
+            return self._json(401, {"ok": False, "error": "Unauthorized"})
         length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(length) if length > 0 else b""
 

@@ -89,6 +89,9 @@ function finalizeActiveSession() {
         headers: {
           "Content-Type": "application/json",
           "Content-Length": Buffer.byteLength(payload),
+          ...(config.relay.apiToken
+            ? { Authorization: `Bearer ${config.relay.apiToken}` }
+            : {}),
         },
         timeout: 4000,
       });
@@ -111,6 +114,9 @@ function fetchCloudReports() {
         hostname: config.relay.host,
         port: config.relay.apiPort || 8090,
         path: `/api/reports?clientId=${cid}`,
+        headers: config.relay.apiToken
+          ? { Authorization: `Bearer ${config.relay.apiToken}` }
+          : {},
         timeout: 3000,
       },
       (res) => {
@@ -405,6 +411,9 @@ app.whenReady().then(() => {
           port: config.relay.apiPort || 8090,
           path: `/api/reports/${encodeURIComponent(id)}?clientId=${cid}`,
           method: "DELETE",
+          headers: config.relay.apiToken
+            ? { Authorization: `Bearer ${config.relay.apiToken}` }
+            : {},
           timeout: 3000,
         });
         req.on("error", () => {});
@@ -490,6 +499,9 @@ app.whenReady().then(() => {
               headers: {
                 "Content-Type": "application/octet-stream",
                 "Content-Length": stat.size,
+                ...(config.relay.apiToken
+                  ? { Authorization: `Bearer ${config.relay.apiToken}` }
+                  : {}),
               },
               timeout: 120000,
             },

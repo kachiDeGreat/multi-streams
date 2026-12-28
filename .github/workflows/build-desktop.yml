@@ -1,0 +1,71 @@
+name: Build Desktop Installers (Windows, macOS, Linux)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - desktop-app
+    tags:
+      - "v*"
+
+jobs:
+  build:
+    name: Build ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win
+            dist_cmd: npm run dist:win
+          - os: macos-latest
+            platform: mac
+            dist_cmd: npm run dist:mac
+          - os: ubuntu-latest
+            platform: linux
+            dist_cmd: npm run dist:linux
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Compile native srtla_send (Linux & macOS)
+        if: matrix.platform != 'win'
+        run: |
+          git clone --depth 1 https://github.com/BELABOX/srtla.git /tmp/srtla
+          cp scripts/srtla_send.c /tmp/srtla/srtla_send.c
+          cd /tmp/srtla
+          make srtla_send
+          mkdir -p "$GITHUB_WORKSPACE/bin"
+          cp /tmp/srtla/srtla_send "$GITHUB_WORKSPACE/bin/srtla_send"
+          chmod +x "$GITHUB_WORKSPACE/bin/srtla_send"
+
+      - name: Remove Linux srtla_send binary on Windows build
+        if: matrix.platform == 'win'
+        shell: bash
+        run: |
+          rm -f bin/srtla_send
+
+      - name: Build Electron installer
+        run: ${{ matrix.dist_cmd }}
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Multi-Streams-${{ matrix.platform }}
+          path: |
+            release/*.exe
+            release/*.dmg
+            release/*.AppImage
+          if-no-files-found: error

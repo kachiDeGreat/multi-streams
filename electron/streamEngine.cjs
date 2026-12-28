@@ -11,11 +11,13 @@ const NodeMediaServer = require("node-media-server");
 const FB_BRIDGE_PORT = 19350;
 
 function resolveFfmpegPath() {
-  // 1. Try bundled ffmpeg-static
+  // 1. Try bundled ffmpeg-static (handle electron-builder app.asar.unpacked!)
   try {
-    const staticPath = require("ffmpeg-static");
-    if (staticPath && fs.existsSync(staticPath)) {
-      return staticPath;
+    const raw = require("ffmpeg-static");
+    if (raw) {
+      const unpacked = raw.replace("app.asar", "app.asar.unpacked");
+      if (fs.existsSync(unpacked)) return unpacked;
+      if (fs.existsSync(raw)) return raw;
     }
   } catch {
     // ignore
@@ -25,11 +27,13 @@ function resolveFfmpegPath() {
 }
 
 function resolveSrtlaSendPath() {
+  const binName = process.platform === "win32" ? "srtla_send.exe" : "srtla_send";
   const candidates = [
-    path.join(__dirname, "..", "bin", process.platform === "win32" ? "srtla_send.exe" : "srtla_send"),
+    process.resourcesPath ? path.join(process.resourcesPath, "bin", binName) : "",
+    path.join(__dirname, "..", "bin", binName),
     "/usr/local/bin/srtla_send",
     "/usr/bin/srtla_send",
-  ];
+  ].filter(Boolean);
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
   }

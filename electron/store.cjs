@@ -17,7 +17,7 @@ const DEFAULT_CONFIG = {
     host: "16.170.180.150",
     srtlaPort: 5000,
     apiPort: 8090,
-    apiToken: "",
+    apiToken: "ms_live_9f4c2a8e7b1d6035a9c4e2f8b1d07a3c",
   },
   pauseSlate: {
     enabled: true,
@@ -49,6 +49,7 @@ function loadConfig() {
           ...DEFAULT_CONFIG.relay,
           ...(parsed.relay || {}),
           host: (parsed.relay && parsed.relay.host) || DEFAULT_CONFIG.relay.host,
+          apiToken: (parsed.relay && parsed.relay.apiToken) || DEFAULT_CONFIG.relay.apiToken,
         },
         pauseSlate: { ...DEFAULT_CONFIG.pauseSlate, ...(parsed.pauseSlate || {}) },
         destinations: Array.isArray(parsed.destinations)
