@@ -1,5 +1,7 @@
 {
   "name": "multi-streams",
+  "description": "Multi-Streams — Internet Bonding & Multistreaming Desktop App",
+  "author": "Multi-Streams",
   "private": true,
   "version": "1.0.0",
   "main": "electron/main.cjs",

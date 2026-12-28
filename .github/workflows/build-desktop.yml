@@ -22,9 +22,6 @@ jobs:
           - os: macos-latest
             platform: mac
             dist_cmd: npm run dist:mac
-          - os: ubuntu-latest
-            platform: linux
-            dist_cmd: npm run dist:linux
 
     steps:
       - name: Checkout repository
