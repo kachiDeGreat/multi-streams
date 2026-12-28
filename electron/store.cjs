@@ -70,8 +70,56 @@ function saveConfig(config) {
   }
 }
 
+function getReportsPath() {
+  const userDataDir = app.getPath("userData");
+  return path.join(userDataDir, "stream-reports.json");
+}
+
+function loadReports() {
+  const reportsPath = getReportsPath();
+  try {
+    if (fs.existsSync(reportsPath)) {
+      const parsed = JSON.parse(fs.readFileSync(reportsPath, "utf-8"));
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch (err) {
+    console.error("[Store] Failed to load reports:", err.message);
+  }
+  return [];
+}
+
+function saveReport(report) {
+  const reportsPath = getReportsPath();
+  try {
+    const existing = loadReports().filter((r) => r.id !== report.id);
+    const updated = [report, ...existing].slice(0, 30);
+    fs.mkdirSync(path.dirname(reportsPath), { recursive: true });
+    fs.writeFileSync(reportsPath, JSON.stringify(updated, null, 2), "utf-8");
+    return updated;
+  } catch (err) {
+    console.error("[Store] Failed to save report:", err.message);
+    return [];
+  }
+}
+
+function deleteReport(id) {
+  const reportsPath = getReportsPath();
+  try {
+    const updated = loadReports().filter((r) => r.id !== id);
+    fs.mkdirSync(path.dirname(reportsPath), { recursive: true });
+    fs.writeFileSync(reportsPath, JSON.stringify(updated, null, 2), "utf-8");
+    return updated;
+  } catch (err) {
+    console.error("[Store] Failed to delete report:", err.message);
+    return [];
+  }
+}
+
 module.exports = {
   DEFAULT_CONFIG,
   loadConfig,
   saveConfig,
+  loadReports,
+  saveReport,
+  deleteReport,
 };

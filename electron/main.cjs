@@ -2,7 +2,7 @@ const { app, BrowserWindow, ipcMain, dialog, powerSaveBlocker, Notification } = 
 const path = require("path");
 const fs = require("fs");
 const http = require("http");
-const { loadConfig, saveConfig } = require("./store.cjs");
+const { loadConfig, saveConfig, loadReports, saveReport, deleteReport } = require("./store.cjs");
 const { NetworkMonitor } = require("./networkMonitor.cjs");
 const { StreamEngine } = require("./streamEngine.cjs");
 
@@ -15,6 +15,125 @@ let prevEnabledLinkIds = new Set();
 let lastAlertTimes = {};
 let baselineStreamMbps = 0;
 let lowBitrateTicks = 0;
+let activeSession = null;
+
+function downsampleTimeline(samples, targetLen = 60) {
+  if (!samples || samples.length === 0) return [];
+  if (samples.length <= targetLen) return samples.map((v) => Number(v.toFixed(2)));
+  const out = [];
+  const step = samples.length / targetLen;
+  for (let i = 0; i < targetLen; i++) {
+    const start = Math.floor(i * step);
+    const end = Math.max(start + 1, Math.floor((i + 1) * step));
+    const slice = samples.slice(start, end);
+    const awayCount = slice.filter((v) => v < 0).length;
+    if (awayCount > slice.length / 2) {
+      out.push(-1);
+    } else {
+      const valid = slice.filter((v) => v >= 0);
+      const avg = valid.length ? valid.reduce((a, b) => a + b, 0) / valid.length : 0;
+      out.push(Number(avg.toFixed(2)));
+    }
+  }
+  return out;
+}
+
+function finalizeActiveSession() {
+  if (!activeSession) return;
+  const session = activeSession;
+  activeSession = null;
+  if (session.totalTicks < 5) return; // Skip tiny <5s blips
+
+  const endedAt = Date.now();
+  const linkReports = Object.values(session.links).map((lk) => ({
+    id: lk.id,
+    displayName: lk.displayName,
+    networkName: lk.networkName,
+    type: lk.type,
+    usedBytes: lk.usedBytes,
+    awaySeconds: lk.awaySeconds,
+    samples: downsampleTimeline(lk.samples, 60),
+  }));
+
+  const destReports = Object.values(session.destinations).map((d) => ({
+    id: d.id,
+    name: d.name,
+    platform: d.platform,
+    videoFormat: d.videoFormat || "landscape",
+    liveSeconds: d.liveSeconds,
+  }));
+
+  const report = {
+    id: session.id,
+    startedAt: session.startedAt,
+    endedAt,
+    durationSeconds: Math.max(1, Math.round((endedAt - session.startedAt) / 1000)),
+    organizationName: session.organizationName || "Multi-Streams",
+    hadDrops: session.maxConsecutiveZeroTicks >= 6,
+    totalUsedBytes: linkReports.reduce((sum, l) => sum + (l.usedBytes || 0), 0),
+    links: linkReports,
+    destinations: destReports,
+  };
+
+  saveReport(report);
+  // Sync tiny JSON report to AWS Cloud Relay so reports live in the cloud
+  if (config?.relay?.host) {
+    try {
+      const payload = JSON.stringify(report);
+      const req = http.request({
+        hostname: config.relay.host,
+        port: config.relay.apiPort || 8090,
+        path: "/api/reports",
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(payload),
+        },
+        timeout: 4000,
+      });
+      req.on("error", () => {});
+      req.write(payload);
+      req.end();
+    } catch {
+      // ignore offline
+    }
+  }
+  sendToRenderer("report:created", report);
+}
+
+function fetchCloudReports() {
+  return new Promise((resolve) => {
+    if (!config?.relay?.host) return resolve(loadReports());
+    const req = http.get(
+      {
+        hostname: config.relay.host,
+        port: config.relay.apiPort || 8090,
+        path: "/api/reports",
+        timeout: 3000,
+      },
+      (res) => {
+        let data = "";
+        res.on("data", (c) => (data += c));
+        res.on("end", () => {
+          try {
+            const parsed = JSON.parse(data);
+            if (Array.isArray(parsed.reports) && parsed.reports.length > 0) {
+              return resolve(parsed.reports);
+            }
+          } catch {
+            // fallback
+          }
+          resolve(loadReports());
+        });
+      }
+    );
+    req.on("error", () => resolve(loadReports()));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(loadReports());
+    });
+  });
+}
 
 function sendDesktopAlert(key, title, body, severity = "warn", cooldownMs = 20000) {
   const now = Date.now();
@@ -154,26 +273,98 @@ app.whenReady().then(() => {
 
     // 4. Severe upload stall alert while live (only fires if speed collapses < 0.5 Mbps for 8+ sec)
     if (!isLive) {
+      if (activeSession) {
+        finalizeActiveSession();
+      }
       baselineStreamMbps = 0;
       lowBitrateTicks = 0;
-    } else if (currIds.size > 0) {
-      if (snapshot.totalMbps > baselineStreamMbps) {
-        baselineStreamMbps = snapshot.totalMbps;
+    } else {
+      // Record broadcast session for automatic Stream Report
+      if (!activeSession) {
+        activeSession = {
+          id: `rep-${Date.now()}`,
+          startedAt: Date.now(),
+          organizationName: config.organizationName || "Multi-Streams",
+          totalTicks: 0,
+          consecutiveZeroTicks: 0,
+          maxConsecutiveZeroTicks: 0,
+          links: {},
+          destinations: {},
+        };
       }
-      if (baselineStreamMbps >= 1.5 && snapshot.totalMbps < 0.5) {
-        lowBitrateTicks++;
-        if (lowBitrateTicks >= 8) {
-          sendDesktopAlert(
-            "low-bitrate",
-            "Stream Upload Critically Low",
-            `Upload dropped to ${snapshot.totalMbps.toFixed(1)} Mbps. Check your internet connections.`,
-            "warn",
-            60000
-          );
-          lowBitrateTicks = 0;
+      activeSession.totalTicks++;
+      if (activeSession.totalTicks > 5 && snapshot.totalMbps < 0.05) {
+        activeSession.consecutiveZeroTicks++;
+        if (activeSession.consecutiveZeroTicks > activeSession.maxConsecutiveZeroTicks) {
+          activeSession.maxConsecutiveZeroTicks = activeSession.consecutiveZeroTicks;
         }
       } else {
-        lowBitrateTicks = 0;
+        activeSession.consecutiveZeroTicks = 0;
+      }
+
+      const liveLinkMap = new Map(snapshot.links.filter((l) => l.enabled).map((l) => [l.id, l]));
+      for (const [id, link] of liveLinkMap.entries()) {
+        if (!activeSession.links[id]) {
+          // Backfill earlier ticks as away (-1) if plugged in mid-stream
+          const priorAway = Math.max(0, activeSession.totalTicks - 1);
+          activeSession.links[id] = {
+            id: link.id,
+            displayName: link.displayName,
+            networkName: link.networkName,
+            type: link.type,
+            usedBytes: 0,
+            awaySeconds: priorAway,
+            samples: new Array(priorAway).fill(-1),
+          };
+        }
+        const entry = activeSession.links[id];
+        entry.networkName = link.networkName;
+        if (link.usedBytes > entry.usedBytes) entry.usedBytes = link.usedBytes;
+        entry.samples.push(link.uploadMbps);
+      }
+      // Mark previously seen links that are currently disconnected as away (-1)
+      for (const [id, entry] of Object.entries(activeSession.links)) {
+        if (!liveLinkMap.has(id)) {
+          entry.awaySeconds++;
+          entry.samples.push(-1);
+        }
+      }
+
+      // Track active destinations
+      for (const dest of config.destinations || []) {
+        if (dest.enabled) {
+          if (!activeSession.destinations[dest.id]) {
+            activeSession.destinations[dest.id] = {
+              id: dest.id,
+              name: dest.name,
+              platform: dest.platform,
+              videoFormat: dest.videoFormat || "landscape",
+              liveSeconds: 0,
+            };
+          }
+          activeSession.destinations[dest.id].liveSeconds++;
+        }
+      }
+
+      if (currIds.size > 0) {
+        if (snapshot.totalMbps > baselineStreamMbps) {
+          baselineStreamMbps = snapshot.totalMbps;
+        }
+        if (baselineStreamMbps >= 1.5 && snapshot.totalMbps < 0.5) {
+          lowBitrateTicks++;
+          if (lowBitrateTicks >= 8) {
+            sendDesktopAlert(
+              "low-bitrate",
+              "Stream Upload Critically Low",
+              `Upload dropped to ${snapshot.totalMbps.toFixed(1)} Mbps. Check your internet connections.`,
+              "warn",
+              60000
+            );
+            lowBitrateTicks = 0;
+          }
+        } else {
+          lowBitrateTicks = 0;
+        }
       }
     }
 
@@ -193,13 +384,34 @@ app.whenReady().then(() => {
   streamEngine.startIngestServer();
 
   // IPC Handlers
-  ipcMain.handle("app:getInitialState", () => ({
+  ipcMain.handle("app:getInitialState", async () => ({
     config,
     engine: streamEngine.getState(),
     network: networkMonitor.getSnapshot(),
+    reports: await fetchCloudReports(),
     version: app.getVersion() || "1.0.0",
     platform: process.platform,
   }));
+
+  ipcMain.handle("reports:list", () => fetchCloudReports());
+  ipcMain.handle("reports:delete", (_evt, id) => {
+    if (config?.relay?.host) {
+      try {
+        const req = http.request({
+          hostname: config.relay.host,
+          port: config.relay.apiPort || 8090,
+          path: `/api/reports/${encodeURIComponent(id)}`,
+          method: "DELETE",
+          timeout: 3000,
+        });
+        req.on("error", () => {});
+        req.end();
+      } catch {
+        // ignore
+      }
+    }
+    return deleteReport(id);
+  });
 
   ipcMain.handle("config:update", (_evt, patch) => {
     config = {

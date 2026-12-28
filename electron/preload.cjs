@@ -9,6 +9,14 @@ contextBridge.exposeInMainWorld("multiStreamsAPI", {
   stopBroadcast: () => ipcRenderer.invoke("stream:stop"),
   pickSlateFile: () => ipcRenderer.invoke("slate:pickFile"),
   testRelay: (relayCfg) => ipcRenderer.invoke("relay:test", relayCfg),
+  getReports: () => ipcRenderer.invoke("reports:list"),
+  deleteReport: (id) => ipcRenderer.invoke("reports:delete", id),
+
+  onReportCreated: (callback) => {
+    const listener = (_evt, report) => callback(report);
+    ipcRenderer.on("report:created", listener);
+    return () => ipcRenderer.removeListener("report:created", listener);
+  },
 
   onNetworkUpdate: (callback) => {
     const listener = (_evt, snapshot) => callback(snapshot);

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Radio, BarChart3, Send, Settings, HelpCircle, AlertTriangle } from "lucide-react";
+import { Radio, BarChart3, Send, FileBarChart2, Settings, HelpCircle, AlertTriangle } from "lucide-react";
 import toast, { Toaster } from "react-hot-toast";
 import type {
   AppConfig,
@@ -9,15 +9,17 @@ import type {
   NetworkLink,
   NetworkSnapshot,
   RelayConfig,
+  StreamReport,
 } from "./types";
 import { LiveView } from "./views/LiveView";
 import { LinksView } from "./views/LinksView";
 import { DestinationsView } from "./views/DestinationsView";
+import { ReportsView } from "./views/ReportsView";
 import { SettingsView } from "./views/SettingsView";
 import { HelpView } from "./views/HelpView";
 import styles from "./styles/AppShell.module.css";
 
-type NavTab = "live" | "links" | "destinations" | "settings" | "help";
+type NavTab = "live" | "links" | "destinations" | "reports" | "settings" | "help";
 
 const LOCAL_STORAGE_KEY = "multi_streams_desktop_preview_config_v2";
 
@@ -108,6 +110,7 @@ export function App() {
     isElectron ? INITIAL_CONFIG : loadPreviewConfig()
   );
   const [version, setVersion] = useState("1.0.0");
+  const [reports, setReports] = useState<StreamReport[]>([]);
 
   const [engine, setEngine] = useState<EngineState>({
     isLive: false,
@@ -152,11 +155,20 @@ export function App() {
       setConfig(init.config);
       setEngine(init.engine);
       setNetwork(init.network);
+      setReports(init.reports || []);
       setVersion(init.version);
     });
 
     const unsubNet = api.onNetworkUpdate((snap) => setNetwork(snap));
     const unsubEng = api.onEngineState((st) => setEngine(st));
+    const unsubRep = api.onReportCreated
+      ? api.onReportCreated((report) => {
+          setReports((prev) => [report, ...prev.filter((r) => r.id !== report.id)]);
+          toast.success("Stream Report generated — view it in the Reports tab!", {
+            duration: 5000,
+          });
+        })
+      : () => {};
     const unsubAlert = api.onAlert((alert) => {
       if (alert.severity === "error") {
         toast.error(`${alert.title} — ${alert.body}`, { duration: 7000 });
@@ -170,6 +182,7 @@ export function App() {
     return () => {
       unsubNet();
       unsubEng();
+      unsubRep();
       unsubAlert();
     };
   }, []);
@@ -562,6 +575,17 @@ export function App() {
               <Send size={15} />
               <span>Destinations</span>
             </button>
+
+            <button
+              type="button"
+              className={`${styles.navItem} ${
+                tab === "reports" ? styles.navItemActive : ""
+              }`}
+              onClick={() => setTab("reports")}
+            >
+              <FileBarChart2 size={15} />
+              <span>Reports</span>
+            </button>
           </nav>
 
           <div className={styles.sidebarFooter}>
@@ -624,6 +648,19 @@ export function App() {
               onToggleDestination={handleToggleDestination}
               onPickSlateFile={handlePickSlateFile}
               onUpdateSlate={handleUpdateSlate}
+            />
+          )}
+
+          {tab === "reports" && (
+            <ReportsView
+              reports={reports}
+              onDeleteReport={async (id) => {
+                if (window.multiStreamsAPI?.deleteReport) {
+                  await window.multiStreamsAPI.deleteReport(id);
+                }
+                setReports((prev) => prev.filter((r) => r.id !== id));
+                toast.success("Report deleted.");
+              }}
             />
           )}
 

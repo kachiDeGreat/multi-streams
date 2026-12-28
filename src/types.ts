@@ -91,10 +91,41 @@ export interface EngineState {
   logs: LogEntry[];
 }
 
+export interface StreamReportLink {
+  id: string;
+  displayName: string;
+  networkName: string;
+  type: LinkType;
+  usedBytes: number;
+  awaySeconds: number;
+  samples: number[]; // >= 0 Mbps carrying, -1 when away/disconnected
+}
+
+export interface StreamReportDestination {
+  id: string;
+  name: string;
+  platform: PlatformType;
+  videoFormat?: VideoFormat;
+  liveSeconds: number;
+}
+
+export interface StreamReport {
+  id: string;
+  startedAt: number;
+  endedAt: number;
+  durationSeconds: number;
+  organizationName: string;
+  hadDrops: boolean;
+  totalUsedBytes: number;
+  links: StreamReportLink[];
+  destinations: StreamReportDestination[];
+}
+
 export interface InitialAppState {
   config: AppConfig;
   engine: EngineState;
   network: NetworkSnapshot;
+  reports?: StreamReport[];
   version: string;
   platform: string;
 }
@@ -117,9 +148,12 @@ export interface MultiStreamsBridge {
   stopBroadcast: () => Promise<EngineState>;
   pickSlateFile: () => Promise<PauseSlateConfig | null>;
   testRelay: (relayCfg: RelayConfig) => Promise<{ ok: boolean; message: string }>;
+  getReports?: () => Promise<StreamReport[]>;
+  deleteReport?: (id: string) => Promise<StreamReport[]>;
   onNetworkUpdate: (cb: (snapshot: NetworkSnapshot) => void) => () => void;
   onEngineState: (cb: (state: EngineState) => void) => () => void;
   onAlert: (cb: (alert: AppAlert) => void) => () => void;
+  onReportCreated?: (cb: (report: StreamReport) => void) => () => void;
 }
 
 declare global {

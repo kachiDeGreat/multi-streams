@@ -21,6 +21,7 @@ API_PORT = 8090
 MEDIAMTX_API = "http://127.0.0.1:9997/v3/paths/list"
 BASE_DIR = "/opt/multi-streams-relay"
 ROUTES_FILE = os.path.join(BASE_DIR, "routes.json")
+REPORTS_FILE = os.path.join(BASE_DIR, "reports.json")
 STANDARD_SLATE_FILE = os.path.join(BASE_DIR, "standard_slate.mp4")
 CUSTOM_SLATE_RAW = os.path.join(BASE_DIR, "custom_slate_raw.mp4")
 CUSTOM_SLATE_FILE = os.path.join(BASE_DIR, "custom_slate.mp4")
@@ -70,6 +71,26 @@ def save_state():
             )
     except Exception as e:
         log(f"State save warning: {e}")
+
+
+def load_reports():
+    if os.path.exists(REPORTS_FILE):
+        try:
+            with open(REPORTS_FILE, "r") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    return data
+        except Exception as e:
+            log(f"Reports load warning: {e}")
+    return []
+
+
+def save_reports(items):
+    try:
+        with open(REPORTS_FILE, "w") as f:
+            json.dump(items[:50], f, indent=2)
+    except Exception as e:
+        log(f"Reports save warning: {e}")
 
 
 def ensure_standard_slate():
@@ -331,6 +352,16 @@ class RelayHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         self._json(200, {"ok": True})
 
+    def do_DELETE(self):
+        if self.path.startswith("/api/reports/"):
+            rep_id = self.path.split("/api/reports/", 1)[1].strip()
+            with lock:
+                items = [r for r in load_reports() if r.get("id") != rep_id]
+                save_reports(items)
+            self._json(200, {"ok": True, "reports": items})
+        else:
+            self._json(404, {"ok": False, "error": "Not found"})
+
     def do_GET(self):
         if self.path.startswith("/api/health"):
             with lock:
@@ -346,6 +377,9 @@ class RelayHandler(BaseHTTPRequestHandler):
                         ],
                     },
                 )
+        elif self.path.startswith("/api/reports"):
+            with lock:
+                self._json(200, {"ok": True, "reports": load_reports()})
         elif self.path.startswith("/api/slate/preview"):
             want_custom = "mode=custom" in self.path
             target_file = (
@@ -417,6 +451,17 @@ class RelayHandler(BaseHTTPRequestHandler):
                 )
             except Exception as e:
                 self._json(500, {"success": False, "error": str(e)})
+        elif self.path == "/api/reports":
+            try:
+                report = json.loads(body.decode("utf-8") or "{}")
+                with lock:
+                    existing = [r for r in load_reports() if r.get("id") != report.get("id")]
+                    updated = [report] + existing
+                    save_reports(updated)
+                log(f"Saved cloud Stream Report {report.get('id')} ({report.get('durationSeconds')}s)")
+                self._json(200, {"ok": True, "reports": updated[:50]})
+            except Exception as e:
+                self._json(500, {"ok": False, "error": str(e)})
         elif self.path == "/api/slate":
             try:
                 with open(CUSTOM_SLATE_RAW, "wb") as f:
