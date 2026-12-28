@@ -135,7 +135,15 @@ export function DestinationsView({
                     <PlatformIcon platform={dest.platform} />
                   </div>
                   <div>
-                    <div className={styles.rowTitle}>{dest.name}</div>
+                    <div className={styles.rowTitle} style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                      <span>{dest.name}</span>
+                      {dest.videoFormat === "vertical_fit" && (
+                        <span className={styles.tagBadge}>9:16 FIT</span>
+                      )}
+                      {dest.videoFormat === "vertical_crop" && (
+                        <span className={styles.tagBadge}>9:16 CROP</span>
+                      )}
+                    </div>
                     <div className={styles.rowSub}>{describeDest(dest)}</div>
                     {isDestLive && (
                       <div className={styles.rowLiveTag}>

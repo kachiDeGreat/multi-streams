@@ -164,20 +164,43 @@ def stop_worker(dest_id):
         pass
 
 
-def start_worker(dest_id, mode, target_url, path_name="live"):
+def start_worker(dest_id, mode, target_url, path_name="live", video_format="landscape"):
     safe = re.sub(r"[^a-zA-Z0-9_-]", "_", str(dest_id))
     log_path = os.path.join(LOG_DIR, f"worker_{safe}.log")
     try:
         lf = open(log_path, "a")
-        lf.write(f"\n--- START [{mode}] {time.strftime('%Y-%m-%d %H:%M:%S')} -> {target_url} ---\n")
+        lf.write(f"\n--- START [{mode}:{video_format}] {time.strftime('%Y-%m-%d %H:%M:%S')} -> {target_url} ---\n")
         lf.flush()
+
+        # Build video encoding args: pass-through (-c copy) for 16:9 landscape,
+        # or cloud vertical 9:16 conversion (Fit in middle or Auto-Crop)
+        if video_format == "vertical_fit":
+            codec_args = [
+                "-vf",
+                "scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2:color=0x0a0a0b",
+                "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                "-b:v", "3000k", "-maxrate", "3000k", "-bufsize", "6000k",
+                "-pix_fmt", "yuv420p", "-g", "60",
+                "-c:a", "copy",
+            ]
+        elif video_format == "vertical_crop":
+            codec_args = [
+                "-vf",
+                "crop=ih*9/16:ih:(iw-ih*9/16)/2:0,scale=720:1280",
+                "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                "-b:v", "3000k", "-maxrate", "3000k", "-bufsize", "6000k",
+                "-pix_fmt", "yuv420p", "-g", "60",
+                "-c:a", "copy",
+            ]
+        else:
+            codec_args = ["-c", "copy"]
 
         if mode == "live":
             cmd = [
                 "ffmpeg",
                 "-nostdin",
                 "-i", f"rtmp://127.0.0.1:1935/{path_name}",
-                "-c", "copy",
+                *codec_args,
                 "-flvflags", "no_duration_filesize",
                 "-f", "flv",
                 target_url,
@@ -190,7 +213,7 @@ def start_worker(dest_id, mode, target_url, path_name="live"):
                 "-re",
                 "-stream_loop", "-1",
                 "-i", slate_path,
-                "-c", "copy",
+                *codec_args,
                 "-flvflags", "no_duration_filesize",
                 "-f", "flv",
                 target_url,
@@ -206,9 +229,10 @@ def start_worker(dest_id, mode, target_url, path_name="live"):
             "proc": proc,
             "mode": mode,
             "target_url": target_url,
+            "video_format": video_format,
             "log_file": lf,
         }
-        log(f"[ACTIVE:{mode.upper()}] {dest_id} -> {target_url} (PID {proc.pid})")
+        log(f"[ACTIVE:{mode.upper()}:{video_format}] {dest_id} -> {target_url} (PID {proc.pid})")
     except Exception as e:
         log(f"Failed starting worker {dest_id}: {e}")
 
@@ -234,8 +258,9 @@ def sync_workers():
             if d.get("enabled"):
                 did = d.get("id") or d.get("name") or d.get("platform")
                 url = format_target_url(d)
+                vfmt = d.get("videoFormat") or "landscape"
                 if url:
-                    enabled_map[did] = url
+                    enabled_map[did] = {"url": url, "video_format": vfmt}
 
         if not enabled_map:
             session_was_live = False
@@ -257,24 +282,31 @@ def sync_workers():
                 slate_started_at = None
                 desired_mode = None
 
-        # Stop workers that shouldn't run or need mode/url switch
+        # Stop workers that shouldn't run or need mode/url/format switch
         for did in list(active_processes.keys()):
             info = active_processes[did]
-            expected_url = enabled_map.get(did)
+            expected = enabled_map.get(did)
             if (
                 not desired_mode
-                or not expected_url
+                or not expected
                 or info["mode"] != desired_mode
-                or info["target_url"] != expected_url
+                or info["target_url"] != expected["url"]
+                or info.get("video_format", "landscape") != expected["video_format"]
                 or info["proc"].poll() is not None
             ):
                 stop_worker(did)
 
         # Start missing workers
         if desired_mode:
-            for did, url in enabled_map.items():
+            for did, spec in enabled_map.items():
                 if did not in active_processes:
-                    start_worker(did, desired_mode, url, active_path_name)
+                    start_worker(
+                        did,
+                        desired_mode,
+                        spec["url"],
+                        active_path_name,
+                        spec["video_format"],
+                    )
 
 
 def monitor_loop():

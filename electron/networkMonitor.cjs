@@ -334,6 +334,15 @@ class NetworkMonitor extends EventEmitter {
       ? this.getStreamStats()
       : { isLive: false, streamMbps: 0, perLinkStreamMbps: null };
 
+    // When a live stream ends: auto-reset stream usage to 0.0 MB and immediately
+    // re-probe idle speeds so network speed never dips to 0.0.
+    const justStopped = Boolean(this.wasLive && !streamStats.isLive);
+    if (justStopped) {
+      this.usedBytesMap = {};
+      this.prevSrtlaBytesMap = {};
+    }
+    this.wasLive = Boolean(streamStats.isLive);
+
     const detected = [];
     let usbCounter = 0;
 
@@ -400,7 +409,12 @@ class NetworkMonitor extends EventEmitter {
           ? srtlaIpMbps !== null
             ? srtlaIpMbps
             : liveLinkMbps
-          : this.probedMbpsMap[name] || liveLinkMbps;
+          : this.probedMbpsMap[name] || this.lastLiveMbpsMap?.[name] || liveLinkMbps;
+
+      if (enabled && streamStats.isLive && measuredUploadMbps > 0) {
+        if (!this.lastLiveMbpsMap) this.lastLiveMbpsMap = {};
+        this.lastLiveMbpsMap[name] = measuredUploadMbps;
+      }
 
       detected.push({
         id: name,
@@ -431,6 +445,10 @@ class NetworkMonitor extends EventEmitter {
     }
 
     this.links = detected;
+
+    if (justStopped) {
+      this.probeAllIdleLinks();
+    }
 
     // Record history point for the stacked area chart
     const perLinkMbps = {};

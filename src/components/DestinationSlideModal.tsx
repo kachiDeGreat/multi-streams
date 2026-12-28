@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { X, Trash2 } from "lucide-react";
-import type { Destination, PlatformType } from "../types";
+import type { Destination, PlatformType, VideoFormat } from "../types";
 import styles from "../styles/AppShell.module.css";
 
 interface DestinationSlideModalProps {
@@ -52,6 +52,9 @@ export function DestinationSlideModal({
     initialData?.rtmpUrl || PRESETS.YouTube.defaultUrl
   );
   const [streamKey, setStreamKey] = useState(initialData?.streamKey || "");
+  const [videoFormat, setVideoFormat] = useState<VideoFormat>(
+    initialData?.videoFormat || "landscape"
+  );
   const [showKey, setShowKey] = useState(false);
   const [error, setError] = useState("");
 
@@ -84,6 +87,7 @@ export function DestinationSlideModal({
       rtmpUrl: cleanUrl,
       streamKey: cleanKey,
       enabled: initialData ? initialData.enabled : true,
+      videoFormat,
     });
   };
 
@@ -173,6 +177,37 @@ export function DestinationSlideModal({
             </button>
           </div>
           <span className={styles.fieldHint}>{preset.keyHint}</span>
+        </div>
+
+        <div className={styles.fieldGroup}>
+          <span className={styles.fieldLabel}>Video ratio (16:9 / 9:16 Vertical)</span>
+          <div className={styles.tabBar}>
+            {(
+              [
+                { id: "landscape", label: "16:9 Original" },
+                { id: "vertical_fit", label: "9:16 Fit" },
+                { id: "vertical_crop", label: "9:16 Crop" },
+              ] as { id: VideoFormat; label: string }[]
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                className={`${styles.tabBtn} ${
+                  videoFormat === opt.id ? styles.tabBtnActive : ""
+                }`}
+                onClick={() => setVideoFormat(opt.id)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <span className={styles.fieldHint}>
+            {videoFormat === "landscape"
+              ? "Sends your original 16:9 stream untouched (best for YouTube & Facebook)."
+              : videoFormat === "vertical_fit"
+              ? "Places your full 16:9 video centered in the middle of a 9:16 vertical frame."
+              : "Auto-crops the center of your 16:9 video to fill a 9:16 vertical screen."}
+          </span>
         </div>
 
         {error && (

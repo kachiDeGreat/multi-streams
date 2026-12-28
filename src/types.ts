@@ -1,4 +1,5 @@
 export type PlatformType = "YouTube" | "Facebook" | "Custom";
+export type VideoFormat = "landscape" | "vertical_fit" | "vertical_crop";
 
 export interface Destination {
   id: string;
@@ -7,6 +8,7 @@ export interface Destination {
   rtmpUrl: string;
   streamKey: string;
   enabled: boolean;
+  videoFormat?: VideoFormat;
 }
 
 export type LinkType = "ethernet" | "wifi" | "usb_dongle" | "phone_usb" | "mifi" | "other";
