@@ -76,14 +76,15 @@ function finalizeActiveSession() {
   };
 
   saveReport(report);
-  // Sync tiny JSON report to AWS Cloud Relay so reports live in the cloud
+  // Sync tiny JSON report to AWS Cloud Relay scoped by clientId
   if (config?.relay?.host) {
     try {
-      const payload = JSON.stringify(report);
+      const cid = encodeURIComponent(config.clientId || "live");
+      const payload = JSON.stringify({ ...report, clientId: config.clientId || "live" });
       const req = http.request({
         hostname: config.relay.host,
         port: config.relay.apiPort || 8090,
-        path: "/api/reports",
+        path: `/api/reports?clientId=${cid}`,
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -104,11 +105,12 @@ function finalizeActiveSession() {
 function fetchCloudReports() {
   return new Promise((resolve) => {
     if (!config?.relay?.host) return resolve(loadReports());
+    const cid = encodeURIComponent(config.clientId || "live");
     const req = http.get(
       {
         hostname: config.relay.host,
         port: config.relay.apiPort || 8090,
-        path: "/api/reports",
+        path: `/api/reports?clientId=${cid}`,
         timeout: 3000,
       },
       (res) => {
@@ -397,10 +399,11 @@ app.whenReady().then(() => {
   ipcMain.handle("reports:delete", (_evt, id) => {
     if (config?.relay?.host) {
       try {
+        const cid = encodeURIComponent(config.clientId || "live");
         const req = http.request({
           hostname: config.relay.host,
           port: config.relay.apiPort || 8090,
-          path: `/api/reports/${encodeURIComponent(id)}`,
+          path: `/api/reports/${encodeURIComponent(id)}?clientId=${cid}`,
           method: "DELETE",
           timeout: 3000,
         });
@@ -482,7 +485,7 @@ app.whenReady().then(() => {
             {
               hostname: config.relay.host,
               port: config.relay.apiPort || 8090,
-              path: "/api/slate",
+              path: `/api/slate?clientId=${encodeURIComponent(config.clientId || "live")}`,
               method: "POST",
               headers: {
                 "Content-Type": "application/octet-stream",

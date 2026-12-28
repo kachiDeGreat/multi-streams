@@ -461,9 +461,10 @@ class StreamEngine extends EventEmitter {
     }
 
     if (!this.srtBridgeProc) {
+      const clientPath = (cfg.clientId || "live").replace(/[^a-zA-Z0-9_-]/g, "");
       const targetSrt = this.srtlaSendPath
-        ? `srt://127.0.0.1:${localSrtPort}?mode=caller&latency=1000&streamid=publish:live`
-        : `srt://${cfg.relay.host}:${cfg.relay.srtlaPort || 5000}?mode=caller&latency=1000&streamid=publish:live`;
+        ? `srt://127.0.0.1:${localSrtPort}?mode=caller&latency=1000&streamid=publish:${clientPath}`
+        : `srt://${cfg.relay.host}:${cfg.relay.srtlaPort || 5000}?mode=caller&latency=1000&streamid=publish:${clientPath}`;
 
       this.srtBridgeProc = spawn(
         this.ffmpegPath,
@@ -529,6 +530,7 @@ class StreamEngine extends EventEmitter {
   syncBondedRelayDestinations(cfg) {
     if (!cfg.relay?.host) return;
     const payload = JSON.stringify({
+      clientId: cfg.clientId || "live",
       destinations: cfg.destinations || [],
       pauseSlate: cfg.pauseSlate || { enabled: false },
       streamKey: this.activeStreamKey || cfg.streamKey || "stream",

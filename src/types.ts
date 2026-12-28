@@ -56,6 +56,7 @@ export interface PauseSlateConfig {
 }
 
 export interface AppConfig {
+  clientId?: string;
   organizationName: string;
   streamKey: string;
   mode: "local" | "bonded";

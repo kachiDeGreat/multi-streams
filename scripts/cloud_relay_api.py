@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """
-Multi-Streams Cloud Bonding Relay API (Method A)
-- Receives destination & pause-slate commands from the Desktop App on TCP 8090
-- Watches MediaMTX (127.0.0.1:9997 API) for incoming bonded SRTLA stream
-- Spawns independent FFmpeg (-c copy) workers per destination (Facebook via stunnel4 127.0.0.1:19350)
-- Automatically plays the "If your stream pauses" holding video if the bonded input drops mid-service
+Multi-Streams Cloud Bonding Relay API (Multi-Tenant Method A)
+- Isolates every desktop installation by its unique `clientId` (e.g. ms_a1b2c3d4e5f6)
+- Supports multiple simultaneous users/churches streaming to multiple platforms each with ZERO clashing
+- Watches MediaMTX (127.0.0.1:9997 API) for all active bonded SRTLA paths
+- Spawns independent FFmpeg workers per client & destination:
+    * 16:9 Original: -c copy (zero transcoding)
+    * 9:16 Fit: 16:9 centered inside 720x1280 vertical frame
+    * 9:16 Crop: center-cropped to fill 720x1280 vertical frame
+    * Facebook / RTMPS routed through stunnel4 OpenSSL bridge on 127.0.0.1:19350
+- Automatically plays each client's "If your stream pauses" holding video (up to 15 min)
+- Stores per-client Stream Reports in the cloud (/api/reports?clientId=...)
 """
 import json
 import os
@@ -14,32 +20,32 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
 API_PORT = 8090
 MEDIAMTX_API = "http://127.0.0.1:9997/v3/paths/list"
 BASE_DIR = "/opt/multi-streams-relay"
-ROUTES_FILE = os.path.join(BASE_DIR, "routes.json")
-REPORTS_FILE = os.path.join(BASE_DIR, "reports.json")
+CLIENTS_FILE = os.path.join(BASE_DIR, "clients_state.json")
 STANDARD_SLATE_FILE = os.path.join(BASE_DIR, "standard_slate.mp4")
-CUSTOM_SLATE_RAW = os.path.join(BASE_DIR, "custom_slate_raw.mp4")
-CUSTOM_SLATE_FILE = os.path.join(BASE_DIR, "custom_slate.mp4")
 LOG_DIR = "/var/log/multi-streams-relay"
+MAX_SLATE_HOLD_SECONDS = 900  # 15 minutes max hold
 
 os.makedirs(BASE_DIR, exist_ok=True)
 os.makedirs(LOG_DIR, exist_ok=True)
 
 lock = threading.Lock()
-saved_destinations = []
-pause_slate_cfg = {"enabled": True, "mode": "standard"}
-active_processes = {}  # dest_id -> { proc, mode ("live"|"slate"), target_url, log_file }
-session_was_live = False
-input_is_live = False
-active_path_name = "live"
-missing_ticks = 0
-slate_started_at = None
-MAX_SLATE_HOLD_SECONDS = 900  # Hold stream for up to 15 minutes for troubleshooting, then end cleanly
+# client_id -> {
+#   "destinations": [...],
+#   "pauseSlate": {"enabled": True, "mode": "standard"},
+#   "active_processes": { dest_id: { proc, mode, target_url, video_format, log_file } },
+#   "session_was_live": False,
+#   "input_is_live": False,
+#   "missing_ticks": 0,
+#   "slate_started_at": None,
+# }
+clients = {}
 
 
 def log(msg):
@@ -48,53 +54,92 @@ def log(msg):
     sys.stderr.flush()
 
 
+def sanitize_client_id(raw):
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]", "", str(raw or "")).strip()
+    return cleaned or "live"
+
+
+def get_client(client_id):
+    cid = sanitize_client_id(client_id)
+    if cid not in clients:
+        clients[cid] = {
+            "destinations": [],
+            "pauseSlate": {"enabled": True, "mode": "standard"},
+            "active_processes": {},
+            "session_was_live": False,
+            "input_is_live": False,
+            "missing_ticks": 0,
+            "slate_started_at": None,
+        }
+    return cid, clients[cid]
+
+
 def load_state():
-    global saved_destinations, pause_slate_cfg
-    if os.path.exists(ROUTES_FILE):
+    if os.path.exists(CLIENTS_FILE):
         try:
-            with open(ROUTES_FILE, "r") as f:
+            with open(CLIENTS_FILE, "r") as f:
                 data = json.load(f)
-                saved_destinations = data.get("destinations", [])
-                pause_slate_cfg = data.get("pauseSlate", pause_slate_cfg)
-            log(f"Loaded {len(saved_destinations)} destinations from disk")
+                for cid, entry in data.items():
+                    _, c = get_client(cid)
+                    c["destinations"] = entry.get("destinations", [])
+                    c["pauseSlate"] = entry.get("pauseSlate", {"enabled": True, "mode": "standard"})
+            log(f"Loaded {len(clients)} isolated client configs from disk")
         except Exception as e:
             log(f"State load warning: {e}")
 
 
 def save_state():
     try:
-        with open(ROUTES_FILE, "w") as f:
-            json.dump(
-                {"destinations": saved_destinations, "pauseSlate": pause_slate_cfg},
-                f,
-                indent=2,
-            )
+        persisted = {
+            cid: {
+                "destinations": c["destinations"],
+                "pauseSlate": c["pauseSlate"],
+            }
+            for cid, c in clients.items()
+        }
+        with open(CLIENTS_FILE, "w") as f:
+            json.dump(persisted, f, indent=2)
     except Exception as e:
         log(f"State save warning: {e}")
 
 
-def load_reports():
-    if os.path.exists(REPORTS_FILE):
+def reports_path_for(client_id):
+    cid = sanitize_client_id(client_id)
+    return os.path.join(BASE_DIR, f"reports_{cid}.json")
+
+
+def load_reports(client_id):
+    rp = reports_path_for(client_id)
+    if os.path.exists(rp):
         try:
-            with open(REPORTS_FILE, "r") as f:
+            with open(rp, "r") as f:
                 data = json.load(f)
                 if isinstance(data, list):
                     return data
         except Exception as e:
-            log(f"Reports load warning: {e}")
+            log(f"Reports load warning ({client_id}): {e}")
     return []
 
 
-def save_reports(items):
+def save_reports(client_id, items):
+    rp = reports_path_for(client_id)
     try:
-        with open(REPORTS_FILE, "w") as f:
+        with open(rp, "w") as f:
             json.dump(items[:50], f, indent=2)
     except Exception as e:
-        log(f"Reports save warning: {e}")
+        log(f"Reports save warning ({client_id}): {e}")
+
+
+def custom_slate_paths(client_id):
+    cid = sanitize_client_id(client_id)
+    return (
+        os.path.join(BASE_DIR, f"custom_slate_raw_{cid}.mp4"),
+        os.path.join(BASE_DIR, f"custom_slate_{cid}.mp4"),
+    )
 
 
 def ensure_standard_slate():
-    """Generate a clean 1080p bold scrolling 'WE'LL BE RIGHT BACK' holding video."""
+    """Generate a clean static 1080p bold centered 'WE'LL BE RIGHT BACK' holding video."""
     if os.path.exists(STANDARD_SLATE_FILE) and os.path.getsize(STANDARD_SLATE_FILE) > 10000:
         return True
     try:
@@ -119,35 +164,37 @@ def ensure_standard_slate():
             STANDARD_SLATE_FILE,
         ]
         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-        log("Generated bold scrolling 'WE'LL BE RIGHT BACK' holding video")
+        log("Generated static 'WE'LL BE RIGHT BACK' holding video")
         return os.path.exists(STANDARD_SLATE_FILE)
     except Exception as e:
         log(f"Failed to generate standard slate: {e}")
         return False
 
 
-def get_active_slate_path():
+def get_active_slate_path(client_id, pause_slate_cfg):
+    _, custom_path = custom_slate_paths(client_id)
     if (
         pause_slate_cfg.get("mode") == "custom"
-        and os.path.exists(CUSTOM_SLATE_FILE)
-        and os.path.getsize(CUSTOM_SLATE_FILE) > 10000
+        and os.path.exists(custom_path)
+        and os.path.getsize(custom_path) > 10000
     ):
-        return CUSTOM_SLATE_FILE
+        return custom_path
     ensure_standard_slate()
     return STANDARD_SLATE_FILE
 
 
-def query_mediamtx_active_path():
-    """Returns active publishing path name from MediaMTX API, or None."""
+def query_mediamtx_active_paths():
+    """Returns set of ALL active publishing path names from MediaMTX API."""
+    active = set()
     try:
         with urllib.request.urlopen(MEDIAMTX_API, timeout=1.5) as resp:
             payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
             for item in payload.get("items", []):
-                if item.get("ready"):
-                    return item.get("name") or "live"
+                if item.get("ready") and item.get("name"):
+                    active.add(item.get("name"))
     except Exception:
         pass
-    return None
+    return active
 
 
 def format_target_url(dest):
@@ -165,8 +212,8 @@ def format_target_url(dest):
     return f"{base}{key}"
 
 
-def stop_worker(dest_id):
-    info = active_processes.pop(dest_id, None)
+def stop_worker(client_state, dest_id):
+    info = client_state["active_processes"].pop(dest_id, None)
     if not info:
         return
     proc = info["proc"]
@@ -185,16 +232,14 @@ def stop_worker(dest_id):
         pass
 
 
-def start_worker(dest_id, mode, target_url, path_name="live", video_format="landscape"):
-    safe = re.sub(r"[^a-zA-Z0-9_-]", "_", str(dest_id))
+def start_worker(client_id, client_state, dest_id, mode, target_url, video_format="landscape"):
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "_", f"{client_id}_{dest_id}")
     log_path = os.path.join(LOG_DIR, f"worker_{safe}.log")
     try:
         lf = open(log_path, "a")
-        lf.write(f"\n--- START [{mode}:{video_format}] {time.strftime('%Y-%m-%d %H:%M:%S')} -> {target_url} ---\n")
+        lf.write(f"\n--- START [{client_id}:{mode}:{video_format}] {time.strftime('%Y-%m-%d %H:%M:%S')} -> {target_url} ---\n")
         lf.flush()
 
-        # Build video encoding args: pass-through (-c copy) for 16:9 landscape,
-        # or cloud vertical 9:16 conversion (Fit in middle or Auto-Crop)
         if video_format == "vertical_fit":
             codec_args = [
                 "-vf",
@@ -220,14 +265,14 @@ def start_worker(dest_id, mode, target_url, path_name="live", video_format="land
             cmd = [
                 "ffmpeg",
                 "-nostdin",
-                "-i", f"rtmp://127.0.0.1:1935/{path_name}",
+                "-i", f"rtmp://127.0.0.1:1935/{client_id}",
                 *codec_args,
                 "-flvflags", "no_duration_filesize",
                 "-f", "flv",
                 target_url,
             ]
         else:
-            slate_path = get_active_slate_path()
+            slate_path = get_active_slate_path(client_id, client_state["pauseSlate"])
             cmd = [
                 "ffmpeg",
                 "-nostdin",
@@ -246,105 +291,101 @@ def start_worker(dest_id, mode, target_url, path_name="live", video_format="land
             stderr=lf,
             preexec_fn=os.setsid,
         )
-        active_processes[dest_id] = {
+        client_state["active_processes"][dest_id] = {
             "proc": proc,
             "mode": mode,
             "target_url": target_url,
             "video_format": video_format,
             "log_file": lf,
         }
-        log(f"[ACTIVE:{mode.upper()}:{video_format}] {dest_id} -> {target_url} (PID {proc.pid})")
+        log(f"[ACTIVE:{client_id}:{mode.upper()}:{video_format}] {dest_id} -> {target_url} (PID {proc.pid})")
     except Exception as e:
-        log(f"Failed starting worker {dest_id}: {e}")
+        log(f"Failed starting worker {client_id}/{dest_id}: {e}")
 
 
-def sync_workers():
-    global input_is_live, active_path_name, session_was_live, missing_ticks, slate_started_at
+def sync_all_clients():
+    active_paths = query_mediamtx_active_paths()
     with lock:
-        detected = query_mediamtx_active_path()
-        if detected:
-            input_is_live = True
-            active_path_name = detected
-            session_was_live = True
-            missing_ticks = 0
-            slate_started_at = None
-        else:
-            missing_ticks += 1
-            # Fast 1-second takeover so YouTube/Facebook don't end the stream before slate starts
-            if missing_ticks >= 1:
-                input_is_live = False
-
-        enabled_map = {}
-        for d in saved_destinations:
-            if d.get("enabled"):
-                did = d.get("id") or d.get("name") or d.get("platform")
-                url = format_target_url(d)
-                vfmt = d.get("videoFormat") or "landscape"
-                if url:
-                    enabled_map[did] = {"url": url, "video_format": vfmt}
-
-        if not enabled_map:
-            session_was_live = False
-            slate_started_at = None
-
-        desired_mode = None
-        if input_is_live:
-            desired_mode = "live"
-        elif session_was_live and pause_slate_cfg.get("enabled", True) and enabled_map:
-            now = time.time()
-            if slate_started_at is None:
-                slate_started_at = now
-                log("Input paused — holding stream with pause video (15 min max hold)")
-            if now - slate_started_at < MAX_SLATE_HOLD_SECONDS:
-                desired_mode = "slate"
+        for cid, c in list(clients.items()):
+            if cid in active_paths:
+                c["input_is_live"] = True
+                c["session_was_live"] = True
+                c["missing_ticks"] = 0
+                c["slate_started_at"] = None
             else:
-                log("15-minute holding timeout reached — ending paused broadcast cleanly.")
-                session_was_live = False
-                slate_started_at = None
-                desired_mode = None
+                c["missing_ticks"] += 1
+                if c["missing_ticks"] >= 1:
+                    c["input_is_live"] = False
 
-        # Stop workers that shouldn't run or need mode/url/format switch
-        for did in list(active_processes.keys()):
-            info = active_processes[did]
-            expected = enabled_map.get(did)
-            if (
-                not desired_mode
-                or not expected
-                or info["mode"] != desired_mode
-                or info["target_url"] != expected["url"]
-                or info.get("video_format", "landscape") != expected["video_format"]
-                or info["proc"].poll() is not None
-            ):
-                stop_worker(did)
+            enabled_map = {}
+            for d in c["destinations"]:
+                if d.get("enabled"):
+                    did = d.get("id") or d.get("name") or d.get("platform")
+                    url = format_target_url(d)
+                    vfmt = d.get("videoFormat") or "landscape"
+                    if url:
+                        enabled_map[did] = {"url": url, "video_format": vfmt}
 
-        # Start missing workers
-        if desired_mode:
-            for did, spec in enabled_map.items():
-                if did not in active_processes:
-                    start_worker(
-                        did,
-                        desired_mode,
-                        spec["url"],
-                        active_path_name,
-                        spec["video_format"],
-                    )
+            if not enabled_map:
+                c["session_was_live"] = False
+                c["slate_started_at"] = None
+
+            desired_mode = None
+            if c["input_is_live"]:
+                desired_mode = "live"
+            elif c["session_was_live"] and c["pauseSlate"].get("enabled", True) and enabled_map:
+                now = time.time()
+                if c["slate_started_at"] is None:
+                    c["slate_started_at"] = now
+                    log(f"[{cid}] Input paused — holding stream with pause video (15 min max)")
+                if now - c["slate_started_at"] < MAX_SLATE_HOLD_SECONDS:
+                    desired_mode = "slate"
+                else:
+                    log(f"[{cid}] 15-minute holding timeout reached — ending paused broadcast.")
+                    c["session_was_live"] = False
+                    c["slate_started_at"] = None
+                    desired_mode = None
+
+            for did in list(c["active_processes"].keys()):
+                info = c["active_processes"][did]
+                expected = enabled_map.get(did)
+                if (
+                    not desired_mode
+                    or not expected
+                    or info["mode"] != desired_mode
+                    or info["target_url"] != expected["url"]
+                    or info.get("video_format", "landscape") != expected["video_format"]
+                    or info["proc"].poll() is not None
+                ):
+                    stop_worker(c, did)
+
+            if desired_mode:
+                for did, spec in enabled_map.items():
+                    if did not in c["active_processes"]:
+                        start_worker(cid, c, did, desired_mode, spec["url"], spec["video_format"])
 
 
 def monitor_loop():
     while True:
         try:
-            sync_workers()
+            sync_all_clients()
         except Exception as e:
             log(f"Monitor error: {e}")
         time.sleep(1)
 
 
 class RelayHandler(BaseHTTPRequestHandler):
+    def _parse(self):
+        parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        cid = sanitize_client_id(qs.get("clientId", ["live"])[0])
+        return parsed.path, qs, cid
+
     def _json(self, code, payload):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
         self.end_headers()
         self.wfile.write(json.dumps(payload).encode("utf-8"))
@@ -353,38 +394,47 @@ class RelayHandler(BaseHTTPRequestHandler):
         self._json(200, {"ok": True})
 
     def do_DELETE(self):
-        if self.path.startswith("/api/reports/"):
-            rep_id = self.path.split("/api/reports/", 1)[1].strip()
+        path, _, cid = self._parse()
+        if path.startswith("/api/reports/"):
+            rep_id = path.split("/api/reports/", 1)[1].strip()
             with lock:
-                items = [r for r in load_reports() if r.get("id") != rep_id]
-                save_reports(items)
+                items = [r for r in load_reports(cid) if r.get("id") != rep_id]
+                save_reports(cid, items)
             self._json(200, {"ok": True, "reports": items})
         else:
             self._json(404, {"ok": False, "error": "Not found"})
 
     def do_GET(self):
-        if self.path.startswith("/api/health"):
+        path, qs, cid = self._parse()
+        if path == "/api/health":
             with lock:
+                active_summary = {
+                    k: [
+                        {"id": did, "mode": v["mode"], "format": v.get("video_format", "landscape")}
+                        for did, v in c["active_processes"].items()
+                    ]
+                    for k, c in clients.items()
+                    if c["active_processes"]
+                }
                 self._json(
                     200,
                     {
                         "ok": True,
                         "service": "multi-streams-bonding-relay",
-                        "inputLive": input_is_live,
-                        "activePath": active_path_name if input_is_live else None,
-                        "runningForwarders": [
-                            {"id": k, "mode": v["mode"]} for k, v in active_processes.items()
-                        ],
+                        "multiTenant": True,
+                        "registeredClients": len(clients),
+                        "activeForwarders": active_summary,
                     },
                 )
-        elif self.path.startswith("/api/reports"):
+        elif path == "/api/reports":
             with lock:
-                self._json(200, {"ok": True, "reports": load_reports()})
-        elif self.path.startswith("/api/slate/preview"):
-            want_custom = "mode=custom" in self.path
+                self._json(200, {"ok": True, "reports": load_reports(cid)})
+        elif path == "/api/slate/preview":
+            want_custom = qs.get("mode", ["standard"])[0] == "custom"
+            _, custom_path = custom_slate_paths(cid)
             target_file = (
-                CUSTOM_SLATE_FILE
-                if want_custom and os.path.exists(CUSTOM_SLATE_FILE)
+                custom_path
+                if want_custom and os.path.exists(custom_path)
                 else STANDARD_SLATE_FILE
             )
             if not os.path.exists(target_file):
@@ -425,72 +475,76 @@ class RelayHandler(BaseHTTPRequestHandler):
             self._json(404, {"ok": False, "error": "Not found"})
 
     def do_POST(self):
-        global saved_destinations, pause_slate_cfg, session_was_live
+        path, _, qs_cid = self._parse()
         length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(length) if length > 0 else b""
 
-        if self.path == "/api/sync-router":
+        if path == "/api/sync-router":
             try:
                 data = json.loads(body.decode("utf-8") or "{}")
+                cid = sanitize_client_id(data.get("clientId") or qs_cid)
                 with lock:
+                    _, c = get_client(cid)
                     if "destinations" in data:
-                        saved_destinations = data["destinations"]
+                        c["destinations"] = data["destinations"]
                     if "pauseSlate" in data:
-                        pause_slate_cfg = data["pauseSlate"]
+                        c["pauseSlate"] = data["pauseSlate"]
                     if data.get("stopSession"):
-                        session_was_live = False
+                        c["session_was_live"] = False
                     save_state()
-                sync_workers()
+                sync_all_clients()
                 self._json(
                     200,
                     {
                         "success": True,
-                        "activeCount": sum(1 for d in saved_destinations if d.get("enabled")),
-                        "runningForwarders": list(active_processes.keys()),
+                        "clientId": cid,
+                        "activeCount": sum(1 for d in c["destinations"] if d.get("enabled")),
+                        "runningForwarders": list(c["active_processes"].keys()),
                     },
                 )
             except Exception as e:
                 self._json(500, {"success": False, "error": str(e)})
-        elif self.path == "/api/reports":
+        elif path == "/api/reports":
             try:
                 report = json.loads(body.decode("utf-8") or "{}")
+                cid = sanitize_client_id(report.get("clientId") or qs_cid)
                 with lock:
-                    existing = [r for r in load_reports() if r.get("id") != report.get("id")]
+                    existing = [r for r in load_reports(cid) if r.get("id") != report.get("id")]
                     updated = [report] + existing
-                    save_reports(updated)
-                log(f"Saved cloud Stream Report {report.get('id')} ({report.get('durationSeconds')}s)")
+                    save_reports(cid, updated)
+                log(f"[{cid}] Saved cloud Stream Report {report.get('id')} ({report.get('durationSeconds')}s)")
                 self._json(200, {"ok": True, "reports": updated[:50]})
             except Exception as e:
                 self._json(500, {"ok": False, "error": str(e)})
-        elif self.path == "/api/slate":
+        elif path == "/api/slate":
             try:
-                with open(CUSTOM_SLATE_RAW, "wb") as f:
+                raw_path, norm_path = custom_slate_paths(qs_cid)
+                with open(raw_path, "wb") as f:
                     f.write(body)
-                # Normalize uploaded video to H.264 + AAC 30fps so YouTube & Facebook always accept it cleanly
                 norm_cmd = [
                     "ffmpeg", "-y",
-                    "-i", CUSTOM_SLATE_RAW,
+                    "-i", raw_path,
                     "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
                     "-r", "30", "-g", "60", "-b:v", "3500k",
                     "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
                     "-movflags", "+faststart",
-                    CUSTOM_SLATE_FILE,
+                    norm_path,
                 ]
                 res = subprocess.run(norm_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120)
                 if res.returncode != 0:
-                    # Fallback if uploaded file had no audio track: add silent audio track
                     norm_silent = [
                         "ffmpeg", "-y",
-                        "-i", CUSTOM_SLATE_RAW,
+                        "-i", raw_path,
                         "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
                         "-shortest",
                         "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
                         "-r", "30", "-g", "60", "-b:v", "3500k",
                         "-c:a", "aac", "-b:a", "128k",
-                        CUSTOM_SLATE_FILE,
+                        "-movflags", "+faststart",
+                        norm_path,
                     ]
                     subprocess.run(norm_silent, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
-                log(f"Uploaded & prepared custom holding slate ({len(body)} bytes)")
+                log(f"[{qs_cid}] Uploaded & prepared custom holding slate ({len(body)} bytes)")
                 self._json(200, {"success": True, "bytes": len(body)})
             except Exception as e:
                 self._json(500, {"success": False, "error": str(e)})
@@ -507,5 +561,5 @@ if __name__ == "__main__":
     t = threading.Thread(target=monitor_loop, daemon=True)
     t.start()
     srv = HTTPServer(("0.0.0.0", API_PORT), RelayHandler)
-    log(f"Multi-Streams Cloud Bonding Relay API listening on 0.0.0.0:{API_PORT}")
+    log(f"Multi-Streams Multi-Tenant Bonding Relay API listening on 0.0.0.0:{API_PORT}")
     srv.serve_forever()

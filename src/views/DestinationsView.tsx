@@ -83,7 +83,8 @@ export function DestinationsView({
   const slate = config.pauseSlate;
   const relayHost = config.relay?.host || "16.170.180.150";
   const relayPort = config.relay?.apiPort || 8090;
-  const slatePreviewUrl = `http://${relayHost}:${relayPort}/api/slate/preview?mode=${slate.mode}&f=${encodeURIComponent(slate.fileName || "std-v4")}`;
+  const cid = encodeURIComponent(config.clientId || "live");
+  const slatePreviewUrl = `http://${relayHost}:${relayPort}/api/slate/preview?clientId=${cid}&mode=${slate.mode}&f=${encodeURIComponent(slate.fileName || "std-v4")}`;
 
   const toggleSlatePreview = () => {
     const vid = slateVideoRef.current;

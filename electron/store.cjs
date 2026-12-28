@@ -1,8 +1,14 @@
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 const { app } = require("electron");
 
+function generateClientId() {
+  return "ms_" + crypto.randomBytes(6).toString("hex");
+}
+
 const DEFAULT_CONFIG = {
+  clientId: "",
   organizationName: "Multi-Streams",
   streamKey: "stream",
   mode: "bonded", // Method A baked in automatically under the hood
@@ -34,9 +40,10 @@ function loadConfig() {
     if (fs.existsSync(configPath)) {
       const raw = fs.readFileSync(configPath, "utf-8");
       const parsed = JSON.parse(raw);
-      return {
+      const loaded = {
         ...DEFAULT_CONFIG,
         ...parsed,
+        clientId: parsed.clientId || generateClientId(),
         mode: "bonded",
         relay: {
           ...DEFAULT_CONFIG.relay,
@@ -51,11 +58,17 @@ function loadConfig() {
           ? parsed.disabledLinkIds
           : [],
       };
+      if (!parsed.clientId) {
+        saveConfig(loaded);
+      }
+      return loaded;
     }
   } catch (err) {
     console.error("[Store] Failed to load config, using defaults:", err.message);
   }
-  return structuredClone(DEFAULT_CONFIG);
+  const fresh = { ...structuredClone(DEFAULT_CONFIG), clientId: generateClientId() };
+  saveConfig(fresh);
+  return fresh;
 }
 
 function saveConfig(config) {
