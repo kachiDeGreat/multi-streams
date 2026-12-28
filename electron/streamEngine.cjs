@@ -4,14 +4,97 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const http = require("http");
+const https = require("https");
 const net = require("net");
 const tls = require("tls");
 const NodeMediaServer = require("node-media-server");
 
 const FB_BRIDGE_PORT = 19350;
+const FFMPEG_RELEASE_TAG = "b6.1.1";
 
-function resolveFfmpegPath() {
-  // 1. Try bundled ffmpeg-static (handle electron-builder app.asar.unpacked!)
+function getManagedFfmpegPath(userDataDir) {
+  if (!userDataDir) return null;
+  const binName = process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg";
+  return path.join(userDataDir, "bin", binName);
+}
+
+function getFfmpegDownloadUrl() {
+  const plat = process.platform;
+  const arch = process.arch === "arm64" ? "arm64" : "x64";
+  if (plat === "win32") {
+    return `https://github.com/eugeneware/ffmpeg-static/releases/download/${FFMPEG_RELEASE_TAG}/ffmpeg-win32-x64`;
+  }
+  if (plat === "darwin") {
+    return `https://github.com/eugeneware/ffmpeg-static/releases/download/${FFMPEG_RELEASE_TAG}/ffmpeg-darwin-${arch}`;
+  }
+  return `https://github.com/eugeneware/ffmpeg-static/releases/download/${FFMPEG_RELEASE_TAG}/ffmpeg-linux-${arch}`;
+}
+
+function downloadFileWithRedirects(url, destPath, redirects = 0) {
+  return new Promise((resolve, reject) => {
+    if (redirects > 5) return reject(new Error("Too many redirects"));
+    const client = url.startsWith("https://") ? https : http;
+    const req = client.get(url, { timeout: 60000 }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        return downloadFileWithRedirects(res.headers.location, destPath, redirects + 1)
+          .then(resolve)
+          .catch(reject);
+      }
+      if (res.statusCode !== 200) {
+        res.resume();
+        return reject(new Error(`HTTP ${res.statusCode}`));
+      }
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+      const tmpPath = `${destPath}.part`;
+      const out = fs.createWriteStream(tmpPath);
+      res.pipe(out);
+      out.on("finish", () => {
+        out.close(() => {
+          try {
+            fs.renameSync(tmpPath, destPath);
+            if (process.platform !== "win32") {
+              fs.chmodSync(destPath, 0o755);
+            }
+            resolve(destPath);
+          } catch (e) {
+            reject(e);
+          }
+        });
+      });
+      out.on("error", (err) => {
+        try { fs.unlinkSync(tmpPath); } catch {}
+        reject(err);
+      });
+    });
+    req.on("error", reject);
+    req.on("timeout", () => {
+      req.destroy();
+      reject(new Error("Download timed out"));
+    });
+  });
+}
+
+function resolveFfmpegPath(userDataDir) {
+  // 1. Check app-managed auto-downloaded binary (<userData>/bin/ffmpeg)
+  const managed = getManagedFfmpegPath(userDataDir);
+  if (managed && fs.existsSync(managed)) {
+    return managed;
+  }
+  // 2. Check system PATH (if user already installed ffmpeg)
+  try {
+    const whichCmd = process.platform === "win32" ? "where ffmpeg" : "which ffmpeg";
+    const found = execSync(whichCmd, { stdio: ["ignore", "pipe", "ignore"] })
+      .toString()
+      .trim()
+      .split("\n")[0];
+    if (found && fs.existsSync(found.trim())) {
+      return found.trim();
+    }
+  } catch {
+    // not in PATH
+  }
+  // 3. Dev-mode fallback (ffmpeg-static in devDependencies)
   try {
     const raw = require("ffmpeg-static");
     if (raw) {
@@ -20,10 +103,9 @@ function resolveFfmpegPath() {
       if (fs.existsSync(raw)) return raw;
     }
   } catch {
-    // ignore
+    // not bundled in production installer
   }
-  // 2. Fallback to system ffmpeg in PATH
-  return "ffmpeg";
+  return null;
 }
 
 function resolveSrtlaSendPath() {
@@ -69,11 +151,13 @@ function formatDestinationUrl(dest) {
 }
 
 class StreamEngine extends EventEmitter {
-  constructor(getConfigFn, networkMonitor) {
+  constructor(getConfigFn, networkMonitor, userDataDir = null) {
     super();
     this.getConfig = getConfigFn;
     this.networkMonitor = networkMonitor;
-    this.ffmpegPath = resolveFfmpegPath();
+    this.userDataDir = userDataDir;
+    this.ffmpegPath = resolveFfmpegPath(userDataDir) || "ffmpeg";
+    this.ffmpegReady = Boolean(resolveFfmpegPath(userDataDir));
     this.srtlaSendPath = resolveSrtlaSendPath();
 
     this.nms = null;
@@ -143,6 +227,33 @@ class StreamEngine extends EventEmitter {
     this.rtmpsBridgeServer.listen(FB_BRIDGE_PORT, "127.0.0.1", () => {
       this.addLog("info", `Built-in Facebook RTMPS OpenSSL bridge ready on 127.0.0.1:${FB_BRIDGE_PORT}`);
     });
+  }
+
+  async ensureFfmpeg(onStatus) {
+    const existing = resolveFfmpegPath(this.userDataDir);
+    if (existing) {
+      this.ffmpegPath = existing;
+      this.ffmpegReady = true;
+      return true;
+    }
+    const target = getManagedFfmpegPath(this.userDataDir);
+    if (!target) return false;
+
+    const url = getFfmpegDownloadUrl();
+    if (onStatus) onStatus("downloading");
+    this.addLog("info", "Downloading missing streaming dependency (FFmpeg)...");
+    try {
+      await downloadFileWithRedirects(url, target);
+      this.ffmpegPath = target;
+      this.ffmpegReady = true;
+      this.addLog("info", "FFmpeg dependency installed and ready.");
+      if (onStatus) onStatus("ready");
+      return true;
+    } catch (err) {
+      this.addLog("error", `Could not download FFmpeg: ${err.message}`);
+      if (onStatus) onStatus("error", err.message);
+      return false;
+    }
   }
 
   startIngestServer() {

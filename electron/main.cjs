@@ -208,7 +208,36 @@ app.whenReady().then(() => {
   networkMonitor = new NetworkMonitor();
   networkMonitor.setDisabledIds(config.disabledLinkIds || []);
 
-  streamEngine = new StreamEngine(() => config, networkMonitor);
+  streamEngine = new StreamEngine(() => config, networkMonitor, app.getPath("userData"));
+
+  // Auto-check FFmpeg dependency on startup; silently download once if missing
+  streamEngine.ensureFfmpeg((status, errMsg) => {
+    if (status === "downloading") {
+      sendDesktopAlert(
+        "ffmpeg-download",
+        "Downloading Missing Dependency",
+        "Downloading FFmpeg streaming engine (one-time setup)...",
+        "warn",
+        1000
+      );
+    } else if (status === "ready") {
+      sendDesktopAlert(
+        "ffmpeg-ready",
+        "Streaming Engine Ready",
+        "FFmpeg installed successfully — you are ready to go live!",
+        "success",
+        1000
+      );
+    } else if (status === "error") {
+      sendDesktopAlert(
+        "ffmpeg-missing",
+        "FFmpeg Required",
+        `Could not auto-download FFmpeg (${errMsg}). Please connect to the internet or install FFmpeg manually.`,
+        "error",
+        1000
+      );
+    }
+  });
 
   // Feed real srtla_send per-IP stream stats into NetworkMonitor
   networkMonitor.setStreamStatsProvider(() => {
