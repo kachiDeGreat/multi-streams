@@ -8,6 +8,7 @@ const https = require("https");
 const net = require("net");
 const tls = require("tls");
 const NodeMediaServer = require("node-media-server");
+const { SrtlaSender } = require("./srtlaSender.cjs");
 
 const FB_BRIDGE_PORT = 19350;
 const FFMPEG_RELEASE_TAG = "b6.1.1";
@@ -158,7 +159,8 @@ class StreamEngine extends EventEmitter {
     this.userDataDir = userDataDir;
     this.ffmpegPath = resolveFfmpegPath(userDataDir) || "ffmpeg";
     this.ffmpegReady = Boolean(resolveFfmpegPath(userDataDir));
-    this.srtlaSendPath = resolveSrtlaSendPath();
+    this.srtlaSendPath = "builtin-srtla"; // Pure Node.js cross-platform SRTLA sender (Win/Mac/Linux)
+    this.srtlaSender = null;
 
     this.nms = null;
     this.rtmpsBridgeServer = null;
@@ -511,10 +513,8 @@ class StreamEngine extends EventEmitter {
     const snap = this.networkMonitor.getSnapshot();
     const activeIps = snap.links.filter((l) => l.enabled && l.ip).map((l) => l.ip);
     try {
-      fs.writeFileSync(this.srtlaIpFile, activeIps.join("\n") + "\n", "utf-8");
-      if (this.srtlaProc && process.platform !== "win32") {
-        // srtla_send reloads IP list on SIGHUP
-        this.srtlaProc.kill("SIGHUP");
+      if (this.srtlaSender) {
+        this.srtlaSender.updateIps(activeIps);
       }
     } catch {
       // ignore
@@ -527,67 +527,45 @@ class StreamEngine extends EventEmitter {
       return;
     }
 
-    this.updateBondedIps();
+    const snap = this.networkMonitor.getSnapshot();
+    const activeIps = snap.links.filter((l) => l.enabled && l.ip).map((l) => l.ip);
 
     const sourceUrl = `rtmp://127.0.0.1:1935${this.activeStreamPath}`;
     const localSrtPort = 6000;
 
-    if (this.srtlaSendPath && !this.srtlaProc) {
-      this.srtlaProc = spawn(
-        this.srtlaSendPath,
-        [
-          String(localSrtPort),
-          cfg.relay.host,
-          String(cfg.relay.srtlaPort || 5000),
-          this.srtlaIpFile,
-        ],
-        { stdio: ["ignore", "pipe", "pipe"] }
-      );
-      this.srtlaLastStatTime = Date.now();
-      let stdoutBuf = "";
-      this.srtlaProc.stdout.on("data", (chunk) => {
-        stdoutBuf += chunk.toString();
-        const lines = stdoutBuf.split("\n");
-        stdoutBuf = lines.pop() || "";
-        for (const line of lines) {
-          if (line.startsWith("SRTLA_STATS ")) {
-            try {
-              const now = Date.now();
-              const dtSec = Math.max(0.25, (now - this.srtlaLastStatTime) / 1000);
-              this.srtlaLastStatTime = now;
-              const byteMap = JSON.parse(line.slice("SRTLA_STATS ".length));
-              const nextMbps = {};
-              let sumMbps = 0;
-              for (const [ip, bytes] of Object.entries(byteMap)) {
-                const b = Number(bytes) || 0;
-                const mbps = Number(((b * 8) / (dtSec * 1_000_000)).toFixed(2));
-                nextMbps[ip] = mbps;
-                sumMbps += mbps;
-                this.srtlaPerIpBytes[ip] = (this.srtlaPerIpBytes[ip] || 0) + b;
-              }
-              this.srtlaPerIpMbps = nextMbps;
-              this.bondedBitrateMbps = Number(sumMbps.toFixed(2));
-            } catch {
-              // ignore malformed stats line
-            }
-          }
+    if (!this.srtlaSender) {
+      this.srtlaSender = new SrtlaSender({
+        localPort: localSrtPort,
+        remoteHost: cfg.relay.host,
+        remotePort: cfg.relay.srtlaPort || 5000,
+      });
+
+      this.srtlaSender.on("log", (level, message) => {
+        this.addLog(level, message);
+      });
+
+      this.srtlaSender.on("stats", ({ perIpBytes, perIpMbps, totalMbps }) => {
+        this.srtlaPerIpMbps = perIpMbps;
+        for (const [ip, b] of Object.entries(perIpBytes)) {
+          this.srtlaPerIpBytes[ip] = (this.srtlaPerIpBytes[ip] || 0) + b;
+        }
+        if (totalMbps > 0) {
+          this.bondedBitrateMbps = totalMbps;
         }
       });
+
+      this.srtlaSender.start(activeIps);
       this.addLog(
         "info",
-        `SRTLA bonding active -> ${cfg.relay.host}:${cfg.relay.srtlaPort || 5000}`
+        `SRTLA bonding active -> ${cfg.relay.host}:${cfg.relay.srtlaPort || 5000} (${activeIps.length} link(s))`
       );
-      this.srtlaProc.on("exit", () => {
-        this.srtlaProc = null;
-        this.srtlaPerIpMbps = {};
-      });
+    } else {
+      this.srtlaSender.updateIps(activeIps);
     }
 
     if (!this.srtBridgeProc) {
       const clientPath = (cfg.clientId || "live").replace(/[^a-zA-Z0-9_-]/g, "");
-      const targetSrt = this.srtlaSendPath
-        ? `srt://127.0.0.1:${localSrtPort}?mode=caller&latency=1000&streamid=publish:${clientPath}`
-        : `srt://${cfg.relay.host}:${cfg.relay.srtlaPort || 5000}?mode=caller&latency=1000&streamid=publish:${clientPath}`;
+      const targetSrt = `srt://127.0.0.1:${localSrtPort}?mode=caller&latency=1000&streamid=publish:${clientPath}`;
 
       this.srtBridgeProc = spawn(
         this.ffmpegPath,
@@ -638,6 +616,14 @@ class StreamEngine extends EventEmitter {
       }
       this.srtBridgeProc = null;
     }
+    if (this.srtlaSender) {
+      try {
+        this.srtlaSender.stop();
+      } catch {
+        // ignore
+      }
+      this.srtlaSender = null;
+    }
     if (this.srtlaProc) {
       try {
         this.srtlaProc.kill("SIGTERM");
@@ -648,6 +634,7 @@ class StreamEngine extends EventEmitter {
     }
     this.bondedBitrateMbps = 0;
     this.srtlaPerIpMbps = {};
+    this.srtlaPerIpBytes = {};
   }
 
   syncBondedRelayDestinations(cfg) {

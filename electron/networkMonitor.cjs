@@ -8,7 +8,7 @@ const EventEmitter = require("events");
  * Lightweight upload probe bound explicitly to a specific local adapter IP
  * (bypasses OS default route so Wi-Fi, LAN, and USB are each measured individually).
  */
-const PROBE_BYTES = 256 * 1024; // 256 KB (~0.25 MB) per probe
+const PROBE_BYTES = 128 * 1024; // 128 KB (~0.125 MB) per probe — fast even on slow links
 const PROBE_BUFFER = Buffer.alloc(PROBE_BYTES, 0x41);
 
 function probeAdapterUploadMbps(localIp) {
@@ -30,7 +30,7 @@ function probeAdapterUploadMbps(localIp) {
           path: "/__up",
           method: "POST",
           localAddress: localIp,
-          timeout: 3500,
+          timeout: 6000,
           headers: {
             "Content-Type": "application/octet-stream",
             "Content-Length": PROBE_BYTES,
@@ -161,7 +161,7 @@ function readConnectionNamesMap() {
     if (process.platform === "win32") {
       exec(
         'powershell -NoProfile -Command "Get-NetConnectionProfile | Select-Object InterfaceAlias,Name | ConvertTo-Json -Compress"',
-        { timeout: 1500 },
+        { timeout: 5000 },
         (err, stdout) => {
           if (err || !stdout) return resolve({});
           try {
@@ -219,26 +219,9 @@ function readTxBytesMap() {
     }
 
     if (platform === "win32") {
-      exec(
-        'powershell -NoProfile -Command "Get-NetAdapterStatistics | Select-Object Name,SentBytes | ConvertTo-Json -Compress"',
-        { timeout: 1500 },
-        (err, stdout) => {
-          if (err || !stdout) return resolve({});
-          try {
-            const parsed = JSON.parse(stdout);
-            const items = Array.isArray(parsed) ? parsed : [parsed];
-            const map = {};
-            for (const item of items) {
-              if (item && item.Name && typeof item.SentBytes === "number") {
-                map[item.Name] = item.SentBytes;
-              }
-            }
-            resolve(map);
-          } catch {
-            resolve({});
-          }
-        }
-      );
+      // Do NOT spawn PowerShell every second on Windows (causes 1500ms timeouts & CPU spikes).
+      // Live stream traffic comes directly from our built-in SrtlaSender; idle speed comes from probeAdapterUploadMbps.
+      resolve({});
       return;
     }
 
@@ -326,7 +309,7 @@ class NetworkMonitor extends EventEmitter {
     const now = Date.now();
     const dtSec = Math.max(0.2, (now - this.prevTime) / 1000);
     const txMap = await readTxBytesMap();
-    if (this.tickCount % 5 === 0) {
+    if (this.tickCount % 15 === 0) {
       this.connNamesMap = await readConnectionNamesMap();
     }
     const osIfaces = os.networkInterfaces();
@@ -373,10 +356,14 @@ class NetworkMonitor extends EventEmitter {
 
       const enabled = !this.disabledIds.has(name);
 
-      // Probe available capacity automatically when idle
-      if (enabled && !streamStats.isLive && this.probedMbpsMap[name] === undefined) {
-        this.probedMbpsMap[name] = 0;
-        this.probeLink(name, ipv4.address);
+      // Probe available capacity automatically when idle (and re-probe whenever an adapter's IP changes)
+      if (enabled && !streamStats.isLive) {
+        const ipChanged = this.lastIpMap && this.lastIpMap[name] && this.lastIpMap[name] !== ipv4.address;
+        if (!this.lastIpMap) this.lastIpMap = {};
+        this.lastIpMap[name] = ipv4.address;
+        if (this.probedMbpsMap[name] === undefined || this.probedMbpsMap[name] === 0 || ipChanged) {
+          this.probeLink(name, ipv4.address);
+        }
       }
 
       // While LIVE: prefer exact real per-IP stats from srtla_send when available!
