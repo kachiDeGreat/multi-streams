@@ -38,6 +38,7 @@
       }
     ],
     "win": {
+      "icon": "build/icon.ico",
       "target": [
         {
           "target": "nsis",
@@ -48,9 +49,13 @@
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true
+      "createDesktopShortcut": true,
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "installerHeaderIcon": "build/icon.ico"
     },
     "mac": {
+      "icon": "build/icon.png",
       "category": "public.app-category.video",
       "target": [
         {
@@ -60,6 +65,7 @@
       ]
     },
     "linux": {
+      "icon": "build/icon.png",
       "category": "AudioVideo",
       "target": ["AppImage"]
     }

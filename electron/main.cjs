@@ -7,6 +7,8 @@ const { NetworkMonitor } = require("./networkMonitor.cjs");
 const { StreamEngine } = require("./streamEngine.cjs");
 
 let mainWindow = null;
+let splashWindow = null;
+let splashStartedAt = 0;
 let config = null;
 let networkMonitor = null;
 let streamEngine = null;
@@ -168,14 +170,59 @@ function updateSleepBlocker(isLive) {
   }
 }
 
-function createWindow() {
+function createSplashWindow() {
+  if (splashWindow && !splashWindow.isDestroyed()) return splashWindow;
+  splashStartedAt = Date.now();
+  splashWindow = new BrowserWindow({
+    width: 660,
+    height: 380,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    frame: false,
+    center: true,
+    show: false,
+    alwaysOnTop: true,
+    backgroundColor: "#0a0a0b",
+    title: "Multi-Streams",
+    icon: path.join(__dirname, process.platform === "win32" ? "icon.ico" : "icon.png"),
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  splashWindow.loadFile(path.join(__dirname, "splash.html"));
+  splashWindow.once("ready-to-show", () => {
+    if (splashWindow && !splashWindow.isDestroyed()) {
+      splashWindow.show();
+    }
+  });
+  splashWindow.on("closed", () => {
+    splashWindow = null;
+  });
+
+  return splashWindow;
+}
+
+function createWindow(withSplash = false) {
+  const MIN_SPLASH_MS = 1200;
+  let revealed = false;
+
+  if (withSplash && (!splashWindow || splashWindow.isDestroyed())) {
+    createSplashWindow();
+  }
+
   mainWindow = new BrowserWindow({
     width: 960,
     height: 640,
     minWidth: 820,
     minHeight: 540,
+    show: !withSplash,
     backgroundColor: "#000000",
     title: "Multi-Streams",
+    icon: path.join(__dirname, process.platform === "win32" ? "icon.ico" : "icon.png"),
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
@@ -183,6 +230,27 @@ function createWindow() {
       nodeIntegration: false,
     },
   });
+
+  const revealMainWindow = () => {
+    if (revealed) return;
+    revealed = true;
+    const elapsed = splashStartedAt ? Date.now() - splashStartedAt : MIN_SPLASH_MS;
+    const remaining = withSplash ? Math.max(0, MIN_SPLASH_MS - elapsed) : 0;
+    setTimeout(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.show();
+        mainWindow.focus();
+      }
+      if (splashWindow && !splashWindow.isDestroyed()) {
+        splashWindow.close();
+      }
+    }, remaining);
+  };
+
+  if (withSplash) {
+    mainWindow.once("ready-to-show", revealMainWindow);
+    setTimeout(revealMainWindow, 8000);
+  }
 
   const devUrl = process.env.VITE_DEV_SERVER_URL;
   if (devUrl) {
@@ -203,6 +271,7 @@ function sendToRenderer(channel, payload) {
 }
 
 app.whenReady().then(() => {
+  createSplashWindow();
   config = loadConfig();
 
   networkMonitor = new NetworkMonitor();
@@ -594,10 +663,10 @@ app.whenReady().then(() => {
     });
   });
 
-  createWindow();
+  createWindow(true);
 
   app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    if (BrowserWindow.getAllWindows().length === 0) createWindow(false);
   });
 });
 

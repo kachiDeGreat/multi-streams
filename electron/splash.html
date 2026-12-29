@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Multi-Streams</title>
+    <style>
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #09090b;
+        color: #f5f5f7;
+        font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        user-select: none;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .frame {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        background:
+          radial-gradient(circle at 50% 52%, rgba(245, 158, 11, 0.08) 0%, rgba(10, 10, 11, 0) 54%),
+          #0a0a0b;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        overflow: hidden;
+      }
+
+      /* Top Brand Bar */
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 15px 22px 12px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+        background: rgba(14, 14, 17, 0.85);
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .brand-icon {
+        width: 26px;
+        height: 26px;
+        display: block;
+      }
+
+      .brand-title {
+        font-size: 14px;
+        font-weight: 800;
+        letter-spacing: 0.06em;
+        color: #f5f5f7;
+      }
+
+      .brand-slash {
+        color: #f59e0b;
+      }
+
+      .status-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        padding: 4px 10px;
+        border-radius: 4px;
+        border: 1px solid rgba(245, 158, 11, 0.28);
+        background: rgba(245, 158, 11, 0.08);
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 10.5px;
+        font-weight: 600;
+        letter-spacing: 0.08em;
+        color: #fbbf24;
+      }
+
+      .status-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 1.5px;
+        background: #f59e0b;
+        animation: pulseDot 1.1s ease-in-out infinite;
+      }
+
+      /* Center Animated Bonding Diagram */
+      .stage {
+        flex: 1;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 10px 22px;
+      }
+
+      .diagram {
+        width: 100%;
+        max-width: 616px;
+        height: 268px;
+        display: block;
+        overflow: visible;
+      }
+
+      /* Animated flowing dashed lines */
+      .wire-bg {
+        fill: none;
+        stroke: rgba(255, 255, 255, 0.08);
+        stroke-width: 2;
+      }
+
+      .wire-in {
+        fill: none;
+        stroke: #22c55e;
+        stroke-width: 2.2;
+        stroke-linecap: round;
+        stroke-dasharray: 7 7;
+        animation: flowForward 0.85s linear infinite;
+      }
+
+      .wire-in.delay-1 {
+        animation-duration: 0.95s;
+      }
+
+      .wire-in.delay-2 {
+        animation-duration: 0.8s;
+      }
+
+      .wire-out {
+        fill: none;
+        stroke: #f59e0b;
+        stroke-width: 2.3;
+        stroke-linecap: round;
+        stroke-dasharray: 7 7;
+        animation: flowForward 0.78s linear infinite;
+      }
+
+      .wire-out.green-accent {
+        stroke: #22c55e;
+        animation-duration: 0.84s;
+      }
+
+      .wire-dropped {
+        fill: none;
+        stroke: rgba(239, 68, 68, 0.58);
+        stroke-width: 1.7;
+        stroke-dasharray: 3 5;
+        animation: pulseDrop 1.6s ease-in-out infinite;
+      }
+
+      .hub-ring {
+        fill: none;
+        stroke: #f59e0b;
+        stroke-opacity: 0.35;
+        stroke-width: 1.5;
+        animation: hubPulse 1.8s ease-in-out infinite;
+        transform-origin: 318px 134px;
+      }
+
+      .live-sq {
+        animation: liveBlink 1.2s ease-in-out infinite;
+      }
+
+      .card-rect {
+        fill: #121216;
+        stroke: rgba(255, 255, 255, 0.24);
+        stroke-width: 1.2;
+      }
+
+      .card-rect.dropped {
+        fill: rgba(239, 68, 68, 0.06);
+        stroke: rgba(239, 68, 68, 0.75);
+      }
+
+      .hub-rect {
+        fill: #0d0d10;
+        stroke: rgba(255, 255, 255, 0.82);
+        stroke-width: 1.5;
+      }
+
+      .node-title {
+        fill: #f5f5f7;
+        font-size: 12.5px;
+        font-weight: 700;
+        font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+
+      .node-sub {
+        fill: #9ca3af;
+        font-size: 9.5px;
+        font-weight: 600;
+        letter-spacing: 0.06em;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+
+      .node-sub.ok {
+        fill: #4ade80;
+      }
+
+      .node-sub.err {
+        fill: #f87171;
+      }
+
+      .hub-caption {
+        fill: #a1a1aa;
+        font-size: 9.5px;
+        font-weight: 700;
+        letter-spacing: 0.16em;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+
+      /* Footer Loading Bar */
+      .footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        padding: 12px 22px 15px;
+        border-top: 1px solid rgba(255, 255, 255, 0.07);
+        background: rgba(14, 14, 17, 0.75);
+      }
+
+      .footer-text {
+        font-size: 11.5px;
+        color: #a1a1aa;
+        letter-spacing: 0.01em;
+      }
+
+      .progress-track {
+        position: relative;
+        width: 150px;
+        height: 4px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.1);
+        overflow: hidden;
+        flex-shrink: 0;
+      }
+
+      .progress-bar {
+        position: absolute;
+        top: 0;
+        left: -45%;
+        width: 45%;
+        height: 100%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, rgba(245, 158, 11, 0.2), #f59e0b, #fbbf24);
+        animation: sweepBar 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+      }
+
+      @keyframes flowForward {
+        from {
+          stroke-dashoffset: 28;
+        }
+        to {
+          stroke-dashoffset: 0;
+        }
+      }
+
+      @keyframes pulseDrop {
+        0%,
+        100% {
+          opacity: 0.45;
+        }
+        50% {
+          opacity: 0.9;
+        }
+      }
+
+      @keyframes hubPulse {
+        0%,
+        100% {
+          transform: scale(1);
+          stroke-opacity: 0.22;
+        }
+        50% {
+          transform: scale(1.06);
+          stroke-opacity: 0.58;
+        }
+      }
+
+      @keyframes pulseDot {
+        0%,
+        100% {
+          opacity: 0.45;
+        }
+        50% {
+          opacity: 1;
+        }
+      }
+
+      @keyframes liveBlink {
+        0%,
+        100% {
+          opacity: 0.55;
+        }
+        50% {
+          opacity: 1;
+        }
+      }
+
+      @keyframes sweepBar {
+        0% {
+          left: -45%;
+        }
+        100% {
+          left: 105%;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="frame">
+      <!-- Top Header -->
+      <div class="header">
+        <div class="brand">
+          <svg class="brand-icon" viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
+            <rect width="100" height="100" rx="22" fill="#0A0A0B" />
+            <rect x="1" y="1" width="98" height="98" rx="21" fill="none" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="2" />
+            <polygon points="14,43 40,43 47,50 40,57 14,57" fill="#F59E0B" />
+            <polygon points="38,23 86,23 86,35 50,35" fill="#F4F4F0" />
+            <polygon points="50,43 86,43 86,57 50,57 57,50" fill="#F59E0B" />
+            <polygon points="50,65 86,65 86,77 38,77" fill="#F4F4F0" />
+          </svg>
+          <span class="brand-title">MULTI<span class="brand-slash">/</span>STREAMS</span>
+        </div>
+        <div class="status-pill">
+          <span class="status-dot"></span>
+          <span>LOADING</span>
+        </div>
+      </div>
+
+      <!-- Animated Network Bonding -> Hub -> Multistream Diagram -->
+      <div class="stage">
+        <svg class="diagram" viewBox="0 0 616 268" xmlns="http://www.w3.org/2000/svg">
+          <!-- Static faint guide tracks underneath -->
+          <path class="wire-bg" d="M 164 34 C 224 34, 224 134, 276 134" />
+          <path class="wire-bg" d="M 164 166 C 220 166, 224 134, 276 134" />
+          <path class="wire-bg" d="M 164 232 C 224 232, 224 134, 276 134" />
+
+          <path class="wire-bg" d="M 360 134 C 402 134, 404 54, 448 54" />
+          <path class="wire-bg" d="M 360 134 C 404 134, 404 134, 448 134" />
+          <path class="wire-bg" d="M 360 134 C 402 134, 404 214, 448 214" />
+
+          <!-- Animated Left-to-Hub Bonded Link Lines -->
+          <path class="wire-in" d="M 164 34 C 224 34, 224 134, 276 134" />
+          <path class="wire-dropped" d="M 164 100 C 216 100, 226 134, 276 134" />
+          <path class="wire-in delay-1" d="M 164 166 C 220 166, 224 134, 276 134" />
+          <path class="wire-in delay-2" d="M 164 232 C 224 232, 224 134, 276 134" />
+
+          <!-- Dropped Link Red X Badge centered exactly on Bézier midpoint -->
+          <g transform="translate(220.75, 117)">
+            <circle r="10" fill="#180d0e" stroke="#ef4444" stroke-width="1.4" />
+            <line x1="-3.8" y1="-3.8" x2="3.8" y2="3.8" stroke="#f87171" stroke-width="1.6" stroke-linecap="round" />
+            <line x1="3.8" y1="-3.8" x2="-3.8" y2="3.8" stroke="#f87171" stroke-width="1.6" stroke-linecap="round" />
+          </g>
+
+          <!-- Animated Hub-to-Destinations Multistream Lines -->
+          <path class="wire-out green-accent" d="M 360 134 C 402 134, 404 54, 448 54" />
+          <path class="wire-out" d="M 360 134 C 404 134, 404 134, 448 134" />
+          <path class="wire-out green-accent" d="M 360 134 C 402 134, 404 214, 448 214" />
+
+          <!-- LEFT SOURCE CARDS -->
+          <!-- 1. Ethernet -->
+          <g transform="translate(6, 10)">
+            <rect class="card-rect" width="158" height="48" rx="3" />
+            <g transform="translate(15, 14)" fill="none" stroke="#22c55e" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="3" width="16" height="14" rx="2" />
+              <path d="M6 17v-3h8v3" />
+              <line x1="7" y1="7" x2="7" y2="10" />
+              <line x1="10" y1="7" x2="10" y2="10" />
+              <line x1="13" y1="7" x2="13" y2="10" />
+            </g>
+            <text class="node-title" x="48" y="22">Ethernet</text>
+            <text class="node-sub" x="48" y="37">CARRYING 40%</text>
+          </g>
+
+          <!-- 2. Wi-Fi (Dropped Failover Example) -->
+          <g transform="translate(6, 76)">
+            <rect class="card-rect dropped" width="158" height="48" rx="3" />
+            <g transform="translate(15, 15)" fill="none" stroke="#f87171" stroke-width="1.8" stroke-linecap="round">
+              <path d="M2 7a12 12 0 0 1 16 0" />
+              <path d="M5.2 10.5a7.5 7.5 0 0 1 9.6 0" />
+              <circle cx="10" cy="14.5" r="1.2" fill="#f87171" stroke="none" />
+            </g>
+            <text class="node-title" x="48" y="22">Wi-Fi</text>
+            <text class="node-sub err" x="48" y="37">DROPPED</text>
+          </g>
+
+          <!-- 3. Phone / USB -->
+          <g transform="translate(6, 142)">
+            <rect class="card-rect" width="158" height="48" rx="3" />
+            <g transform="translate(17, 13)" fill="none" stroke="#22c55e" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="2" width="11" height="18" rx="2" />
+              <circle cx="8.5" cy="16.5" r="0.8" fill="#22c55e" stroke="none" />
+            </g>
+            <text class="node-title" x="48" y="22">Phone</text>
+            <text class="node-sub" x="48" y="37">CARRYING 32%</text>
+          </g>
+
+          <!-- 4. MiFi -->
+          <g transform="translate(6, 208)">
+            <rect class="card-rect" width="158" height="48" rx="3" />
+            <g transform="translate(15, 13)" fill="none" stroke="#22c55e" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="10" width="16" height="8" rx="1.8" />
+              <line x1="6" y1="10" x2="6" y2="3" />
+              <line x1="14" y1="10" x2="14" y2="5" />
+              <circle cx="6" cy="14" r="0.9" fill="#22c55e" stroke="none" />
+              <circle cx="10" cy="14" r="0.9" fill="#22c55e" stroke="none" />
+            </g>
+            <text class="node-title" x="48" y="22">MiFi</text>
+            <text class="node-sub" x="48" y="37">CARRYING 28%</text>
+          </g>
+
+          <!-- CENTER MULTI-STREAMS HUB -->
+          <g>
+            <rect class="hub-ring" x="272" y="88" width="92" height="92" rx="10" />
+            <rect class="hub-rect" x="276" y="92" width="84" height="84" rx="8" />
+            <g transform="translate(290, 106) scale(0.56)">
+              <rect width="100" height="100" rx="18" fill="#0A0A0B" />
+              <polygon points="14,43 40,43 47,50 40,57 14,57" fill="#F59E0B" />
+              <polygon points="38,23 86,23 86,35 50,35" fill="#F4F4F0" />
+              <polygon points="50,43 86,43 86,57 50,57 57,50" fill="#F59E0B" />
+              <polygon points="50,65 86,65 86,77 38,77" fill="#F4F4F0" />
+            </g>
+            <text class="hub-caption" x="318" y="196" text-anchor="middle">MULTI/STREAMS</text>
+          </g>
+
+          <!-- RIGHT DESTINATION CARDS -->
+          <!-- 1. YouTube -->
+          <g transform="translate(448, 30)">
+            <rect class="card-rect" width="160" height="48" rx="3" />
+            <rect x="15" y="15" width="24" height="18" rx="4.5" fill="#ef4444" />
+            <polygon points="24.5,19.8 24.5,28.2 31.8,24" fill="#ffffff" />
+            <text class="node-title" x="50" y="22">YouTube</text>
+            <rect class="live-sq" x="50" y="30" width="5.5" height="5.5" rx="1" fill="#22c55e" />
+            <text class="node-sub ok" x="61" y="36.5">LIVE</text>
+          </g>
+
+          <!-- 2. Facebook -->
+          <g transform="translate(448, 110)">
+            <rect class="card-rect" width="160" height="48" rx="3" />
+            <circle cx="27" cy="24" r="11" fill="#2563eb" />
+            <path d="M29.4 24.2h-1.8v6.6h-2.6v-6.6h-1.4v-2.2h1.4v-1.4c0-1.8 1-3 2.9-3h2v2.2h-1.4c-.7 0-.9.4-.9 1v1.2h2.2l-.4 2.2z" fill="#ffffff" />
+            <text class="node-title" x="50" y="22">Facebook</text>
+            <rect class="live-sq" x="50" y="30" width="5.5" height="5.5" rx="1" fill="#22c55e" />
+            <text class="node-sub ok" x="61" y="36.5">LIVE</text>
+          </g>
+
+          <!-- 3. Twitch -->
+          <g transform="translate(448, 190)">
+            <rect class="card-rect" width="160" height="48" rx="3" />
+            <rect x="16" y="13" width="22" height="22" rx="4.5" fill="#9333ea" />
+            <path d="M21 17h12v8.5l-3.5 3.5H26l-2.5 2v-2H21V17zm8.5 3v4h1.6v-4h-1.6zm-4 0v4h1.6v-4h-1.6z" fill="#ffffff" />
+            <text class="node-title" x="50" y="22">Twitch</text>
+            <rect class="live-sq" x="50" y="30" width="5.5" height="5.5" rx="1" fill="#22c55e" />
+            <text class="node-sub ok" x="61" y="36.5">LIVE</text>
+          </g>
+        </svg>
+      </div>
+
+      <!-- Footer Status -->
+      <div class="footer">
+        <span class="footer-text">Initializing network bonding &amp; streaming engine...</span>
+        <div class="progress-track">
+          <div class="progress-bar"></div>
+        </div>
+      </div>
+    </div>
+  </body>
+</html>
