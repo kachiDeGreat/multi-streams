@@ -439,6 +439,7 @@ class StreamEngine extends EventEmitter {
 
     const proc = spawn(this.ffmpegPath, args, {
       stdio: ["ignore", "ignore", "pipe"],
+      windowsHide: true,
     });
 
     const entry = {
@@ -579,7 +580,7 @@ class StreamEngine extends EventEmitter {
           "mpegts",
           targetSrt,
         ],
-        { stdio: ["ignore", "ignore", "pipe"] }
+        { stdio: ["ignore", "ignore", "pipe"], windowsHide: true }
       );
 
       this.srtBridgeProc.stderr.on("data", (chunk) => {

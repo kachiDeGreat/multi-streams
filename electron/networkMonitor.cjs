@@ -67,36 +67,40 @@ function probeAdapterUploadMbps(localIp) {
  * Classifies an OS network interface name into a human-friendly type & label
  * (LAN cable, Wi-Fi, Phone by USB, USB dongle, MiFi).
  */
-function classifyInterface(name) {
-  const lower = name.toLowerCase();
+function classifyInterface(name, hint = "") {
+  const lower = `${name} ${hint}`.toLowerCase();
 
   if (
     lower.includes("wi-fi") ||
     lower.includes("wifi") ||
+    lower.includes("airport") ||
     lower.includes("wlan") ||
-    lower.startsWith("wl")
+    name.toLowerCase().startsWith("wl")
   ) {
     return { type: "wifi", label: "Wi-Fi" };
   }
 
   if (
-    lower.includes("ethernet") ||
-    lower.startsWith("eth") ||
-    lower.startsWith("enp") ||
-    lower.startsWith("eno") ||
-    lower.startsWith("ens") ||
-    lower.startsWith("enx")
+    lower.includes("iphone") ||
+    lower.includes("android") ||
+    lower.includes("rndis") ||
+    lower.includes("tether") ||
+    name.toLowerCase().startsWith("usb")
   ) {
-    return { type: "ethernet", label: "LAN cable" };
+    return { type: "phone_usb", label: "Phone by USB" };
   }
 
   if (
-    lower.includes("rndis") ||
-    lower.includes("iphone") ||
-    lower.includes("android") ||
-    lower.startsWith("usb")
+    lower.includes("ethernet") ||
+    lower.includes("lan") ||
+    lower.includes("thunderbolt bridge") ||
+    name.toLowerCase().startsWith("eth") ||
+    name.toLowerCase().startsWith("enp") ||
+    name.toLowerCase().startsWith("eno") ||
+    name.toLowerCase().startsWith("ens") ||
+    name.toLowerCase().startsWith("enx")
   ) {
-    return { type: "phone_usb", label: "Phone by USB" };
+    return { type: "ethernet", label: "LAN cable" };
   }
 
   if (
@@ -110,13 +114,14 @@ function classifyInterface(name) {
     return { type: "usb_dongle", label: "USB dongle" };
   }
 
-  return { type: "other", label: name };
+  return { type: "other", label: hint || name };
 }
 
 function isVirtualOrIgnored(name) {
   const lower = name.toLowerCase();
   return (
     lower === "lo" ||
+    lower === "lo0" ||
     lower.startsWith("loopback") ||
     lower.startsWith("docker") ||
     lower.startsWith("br-") ||
@@ -124,10 +129,22 @@ function isVirtualOrIgnored(name) {
     lower.startsWith("virbr") ||
     lower.startsWith("vmnet") ||
     lower.startsWith("vbox") ||
+    lower.startsWith("vethernet") ||
+    lower.startsWith("awdl") ||
+    lower.startsWith("llw") ||
+    lower.startsWith("utun") ||
+    lower.startsWith("anpi") ||
+    lower.startsWith("bridge") ||
+    lower.startsWith("gif") ||
+    lower.startsWith("stf") ||
+    lower === "ap1" ||
     lower.includes("virtual") ||
     lower.includes("wsl") ||
     lower.includes("hyper-v") ||
     lower.includes("tailscale") ||
+    lower.includes("local area connection*") ||
+    lower.includes("isatap") ||
+    lower.includes("teredo") ||
     lower.startsWith("tun") ||
     lower.startsWith("tap")
   );
@@ -161,7 +178,7 @@ function readConnectionNamesMap() {
     if (process.platform === "win32") {
       exec(
         'powershell -NoProfile -Command "Get-NetConnectionProfile | Select-Object InterfaceAlias,Name | ConvertTo-Json -Compress"',
-        { timeout: 5000 },
+        { timeout: 5000, windowsHide: true },
         (err, stdout) => {
           if (err || !stdout) return resolve({});
           try {
@@ -179,6 +196,27 @@ function readConnectionNamesMap() {
           }
         }
       );
+      return;
+    }
+
+    if (process.platform === "darwin") {
+      exec("networksetup -listallhardwareports", { timeout: 3000 }, (err, stdout) => {
+        if (err || !stdout) return resolve({});
+        const map = {};
+        let currentPort = "";
+        for (const line of stdout.split("\n")) {
+          const portMatch = line.match(/^Hardware Port:\s*(.+)$/);
+          if (portMatch) {
+            currentPort = portMatch[1].trim();
+          }
+          const devMatch = line.match(/^Device:\s*(.+)$/);
+          if (devMatch && currentPort) {
+            map[devMatch[1].trim()] = currentPort;
+            currentPort = "";
+          }
+        }
+        resolve(map);
+      });
       return;
     }
 
@@ -335,7 +373,7 @@ class NetworkMonitor extends EventEmitter {
       const ipv4 = addrs.find((a) => a.family === "IPv4" && !a.internal);
       if (!ipv4) continue;
 
-      const cls = classifyInterface(name);
+      const cls = classifyInterface(name, this.connNamesMap[name] || "");
       let displayName = cls.label;
       if (cls.type === "phone_usb" || cls.type === "usb_dongle") {
         usbCounter++;
