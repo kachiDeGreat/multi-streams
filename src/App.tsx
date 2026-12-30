@@ -625,6 +625,7 @@ export function App() {
               engine={engine}
               network={network}
               onToggleDestination={handleToggleDestination}
+              onStopBroadcast={handleStopBroadcast}
               onNavigate={setTab}
             />
           )}

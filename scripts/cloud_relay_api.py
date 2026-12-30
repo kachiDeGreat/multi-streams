@@ -16,13 +16,14 @@ import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
 import urllib.request
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 API_PORT = 8090
 API_TOKEN = os.environ.get("RELAY_API_TOKEN", "ms_live_9f4c2a8e7b1d6035a9c4e2f8b1d07a3c")
@@ -67,6 +68,7 @@ def get_client(client_id):
             "destinations": [],
             "pauseSlate": {"enabled": True, "mode": "standard"},
             "active_processes": {},
+            "dest_statuses": {},
             "session_was_live": False,
             "input_is_live": False,
             "missing_ticks": 0,
@@ -98,8 +100,10 @@ def save_state():
             }
             for cid, c in clients.items()
         }
-        with open(CLIENTS_FILE, "w") as f:
+        tmp = CLIENTS_FILE + ".tmp"
+        with open(tmp, "w") as f:
             json.dump(persisted, f, indent=2)
+        os.replace(tmp, CLIENTS_FILE)
     except Exception as e:
         log(f"State save warning: {e}")
 
@@ -125,8 +129,10 @@ def load_reports(client_id):
 def save_reports(client_id, items):
     rp = reports_path_for(client_id)
     try:
-        with open(rp, "w") as f:
+        tmp = rp + ".tmp"
+        with open(tmp, "w") as f:
             json.dump(items[:50], f, indent=2)
+        os.replace(tmp, rp)
     except Exception as e:
         log(f"Reports save warning ({client_id}): {e}")
 
@@ -233,11 +239,94 @@ def stop_worker(client_state, dest_id):
         pass
 
 
-def start_worker(client_id, client_state, dest_id, mode, target_url, video_format="landscape"):
+def read_current_worker_log(log_path):
+    """Read only the tail of the latest worker run (after the last '--- START [' line)."""
+    try:
+        if not log_path or not os.path.exists(log_path):
+            return ""
+        size = os.path.getsize(log_path)
+        with open(log_path, "rb") as f:
+            if size > 8192:
+                f.seek(size - 8192)
+            text = f.read().decode("utf-8", errors="ignore")
+        idx = text.rfind("--- START [")
+        return text[idx:] if idx >= 0 else text
+    except Exception:
+        return ""
+
+
+def classify_worker_failure(log_path, target_url, platform_name, client_id, runtime_sec):
+    """
+    Distinguish a rejected/wrong stream key from an unreachable RTMP host or a local MediaMTX input drop.
+    Returns (error_code, user_message) or None if the exit was caused purely by local input stopping.
+    """
+    chunk = read_current_worker_log(log_path)
+    lower = chunk.lower()
+    local_ingest_prefix = f"rtmp://127.0.0.1:1935/{client_id}".lower()
+    target_lower = (target_url or "").lower()
+
+    # Check if the error specifically occurred on the local MediaMTX input (e.g., OBS stopped/paused)
+    # and NOT on the remote destination target.
+    target_errored = bool(target_lower and target_lower in lower and (
+        f"{target_lower}: " in lower
+        or "input/output error" in lower.split(target_lower, 1)[-1][:200]
+        or "server error" in lower
+        or "badname" in lower
+        or "rejected" in lower
+    ))
+    local_input_errored = (
+        f"{local_ingest_prefix}: " in lower
+        or f"opening input file {local_ingest_prefix}" in lower
+        or "error opening input" in lower
+    )
+
+    if local_input_errored and not target_errored:
+        return None
+
+    label = platform_name or "Platform"
+
+    if any(tok in lower for tok in (
+        "failed to resolve hostname",
+        "name or service not known",
+        "temporary failure in name resolution",
+        "connection refused",
+        "no route to host",
+        "connection timed out",
+        "operation timed out",
+    )):
+        return ("unreachable", f"Could not reach {label} server — check the RTMP URL.")
+
+    if target_errored or any(tok in lower for tok in (
+        "badname",
+        "publish.badname",
+        "rejected",
+        "unauthorized",
+        "403 forbidden",
+        "401 unauthorized",
+        "server error",
+        "broken pipe",
+        "connection reset by peer",
+        "input/output error",
+        "failed to update header",
+        "error writing trailer",
+        "cannot open connection",
+        "end of file",
+    )) or (runtime_sec < 6.0 and "frame=" not in lower):
+        return (
+            "invalid_stream_key",
+            f"This stream key is wrong — {label} rejected the stream. Click Edit to check your key.",
+        )
+
+    return ("worker_error", f"{label} stream disconnected unexpectedly — retrying...")
+
+
+def start_worker(client_id, client_state, dest_id, mode, target_url, video_format="landscape", platform_name="Platform"):
     safe = re.sub(r"[^a-zA-Z0-9_-]", "_", f"{client_id}_{dest_id}")
     log_path = os.path.join(LOG_DIR, f"worker_{safe}.log")
     try:
-        lf = open(log_path, "a")
+        # Cap individual worker log size so disk can never fill up over months of streaming
+        open_mode = "w" if (os.path.exists(log_path) and os.path.getsize(log_path) > 2 * 1024 * 1024) else "a"
+        lf = open(log_path, open_mode)
         lf.write(f"\n--- START [{client_id}:{mode}:{video_format}] {time.strftime('%Y-%m-%d %H:%M:%S')} -> {target_url} ---\n")
         lf.flush()
 
@@ -297,8 +386,21 @@ def start_worker(client_id, client_state, dest_id, mode, target_url, video_forma
             "mode": mode,
             "target_url": target_url,
             "video_format": video_format,
+            "platform_name": platform_name,
+            "log_path": log_path,
+            "started_at": time.time(),
             "log_file": lf,
         }
+        prev_st = client_state["dest_statuses"].get(dest_id)
+        if not prev_st or prev_st.get("target_url") != target_url or prev_st.get("status") != "error":
+            client_state["dest_statuses"][dest_id] = {
+                "status": "connecting",
+                "errorCode": None,
+                "error": None,
+                "consecutive_failures": 0,
+                "retry_after": 0,
+                "target_url": target_url,
+            }
         log(f"[ACTIVE:{client_id}:{mode.upper()}:{video_format}] {dest_id} -> {target_url} (PID {proc.pid})")
     except Exception as e:
         log(f"Failed starting worker {client_id}/{dest_id}: {e}")
@@ -306,8 +408,12 @@ def start_worker(client_id, client_state, dest_id, mode, target_url, video_forma
 
 def sync_all_clients():
     active_paths = query_mediamtx_active_paths()
+    now = time.time()
     with lock:
         for cid, c in list(clients.items()):
+            if "dest_statuses" not in c:
+                c["dest_statuses"] = {}
+
             if cid in active_paths:
                 c["input_is_live"] = True
                 c["session_was_live"] = True
@@ -324,8 +430,23 @@ def sync_all_clients():
                     did = d.get("id") or d.get("name") or d.get("platform")
                     url = format_target_url(d)
                     vfmt = d.get("videoFormat") or "landscape"
+                    pname = d.get("name") or d.get("platform") or "Platform"
                     if url:
-                        enabled_map[did] = {"url": url, "video_format": vfmt}
+                        enabled_map[did] = {"url": url, "video_format": vfmt, "platform_name": pname}
+                    else:
+                        c["dest_statuses"][did] = {
+                            "status": "error",
+                            "errorCode": "invalid_stream_key",
+                            "error": f"Stream key is missing for {pname} — click Edit to enter your stream key.",
+                            "consecutive_failures": 1,
+                            "retry_after": 0,
+                            "target_url": "",
+                        }
+
+            # Remove statuses for disabled/deleted destinations
+            for did in list(c["dest_statuses"].keys()):
+                if not any((d.get("id") or d.get("name") or d.get("platform")) == did and d.get("enabled") for d in c["destinations"]):
+                    c["dest_statuses"].pop(did, None)
 
             if not enabled_map:
                 c["session_was_live"] = False
@@ -335,7 +456,6 @@ def sync_all_clients():
             if c["input_is_live"]:
                 desired_mode = "live"
             elif c["session_was_live"] and c["pauseSlate"].get("enabled", True) and enabled_map:
-                now = time.time()
                 if c["slate_started_at"] is None:
                     c["slate_started_at"] = now
                     log(f"[{cid}] Input paused — holding stream with pause video (15 min max)")
@@ -350,20 +470,90 @@ def sync_all_clients():
             for did in list(c["active_processes"].keys()):
                 info = c["active_processes"][did]
                 expected = enabled_map.get(did)
+                exit_code = info["proc"].poll()
+
+                if exit_code is not None:
+                    # Worker exited on its own — classify why (e.g., wrong stream key!)
+                    runtime_sec = max(0.0, now - info.get("started_at", now))
+                    try:
+                        info["log_file"].flush()
+                    except Exception:
+                        pass
+                    failure = None
+                    if desired_mode and expected and info["target_url"] == expected["url"]:
+                        failure = classify_worker_failure(
+                            info.get("log_path"),
+                            info["target_url"],
+                            info.get("platform_name"),
+                            cid,
+                            runtime_sec,
+                        )
+                    stop_worker(c, did)
+                    if failure:
+                        err_code, err_msg = failure
+                        prev_fail = c["dest_statuses"].get(did, {}).get("consecutive_failures", 0)
+                        c["dest_statuses"][did] = {
+                            "status": "error",
+                            "errorCode": err_code,
+                            "error": err_msg,
+                            "consecutive_failures": prev_fail + 1,
+                            "retry_after": now + 6.0,
+                            "target_url": info["target_url"],
+                        }
+                        log(f"[ERROR:{cid}:{did}] {err_code}: {err_msg}")
+                    continue
+
                 if (
                     not desired_mode
                     or not expected
                     or info["mode"] != desired_mode
                     or info["target_url"] != expected["url"]
                     or info.get("video_format", "landscape") != expected["video_format"]
-                    or info["proc"].poll() is not None
                 ):
                     stop_worker(c, did)
+                    if not desired_mode or not expected:
+                        c["dest_statuses"].pop(did, None)
+                    elif info["target_url"] != expected["url"]:
+                        # Key or URL changed — clear previous error immediately so new key tests cleanly
+                        c["dest_statuses"].pop(did, None)
+                    continue
+
+                # Worker is still running smoothly — promote to "live" once confirmed sending frames or alive >= 3.5s
+                st = c["dest_statuses"].get(did)
+                if not st or st.get("status") != "live":
+                    runtime_sec = now - info.get("started_at", now)
+                    cur_log = read_current_worker_log(info.get("log_path")) if runtime_sec >= 1.5 else ""
+                    has_frames = ("frame=" in cur_log and "Output #0" in cur_log)
+                    if has_frames or (runtime_sec >= 4.0 and "Output #0" in cur_log):
+                        c["dest_statuses"][did] = {
+                            "status": "live",
+                            "errorCode": None,
+                            "error": None,
+                            "consecutive_failures": 0,
+                            "retry_after": 0,
+                            "target_url": info["target_url"],
+                        }
 
             if desired_mode:
                 for did, spec in enabled_map.items():
                     if did not in c["active_processes"]:
-                        start_worker(cid, c, did, desired_mode, spec["url"], spec["video_format"])
+                        st = c["dest_statuses"].get(did)
+                        if st and st.get("target_url") == spec["url"] and now < st.get("retry_after", 0):
+                            continue
+                        start_worker(
+                            cid,
+                            c,
+                            did,
+                            desired_mode,
+                            spec["url"],
+                            spec["video_format"],
+                            spec["platform_name"],
+                        )
+            else:
+                # Session completely idle — clear stale live/error statuses
+                for did in list(c["dest_statuses"].keys()):
+                    if c["dest_statuses"][did].get("target_url"):
+                        c["dest_statuses"].pop(did, None)
 
 
 def monitor_loop():
@@ -375,7 +565,52 @@ def monitor_loop():
         time.sleep(1)
 
 
+_conn_sem = threading.BoundedSemaphore(32)
+
+
+class RelayHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+    def process_request_thread(self, request, client_address):
+        if not _conn_sem.acquire(blocking=False):
+            try:
+                request.close()
+            except Exception:
+                pass
+            return
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            _conn_sem.release()
+
+
+def _stream_file_range(wfile, path, start, length):
+    remaining = length
+    with open(path, "rb") as f:
+        f.seek(start)
+        while remaining > 0:
+            chunk = f.read(min(65536, remaining))
+            if not chunk:
+                break
+            wfile.write(chunk)
+            remaining -= len(chunk)
+
+
 class RelayHandler(BaseHTTPRequestHandler):
+    timeout = 12
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(self.timeout)
+
+    def handle(self):
+        try:
+            super().handle()
+        except (socket.timeout, TimeoutError, BrokenPipeError, ConnectionResetError):
+            pass
+
     def _parse(self):
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
@@ -383,13 +618,16 @@ class RelayHandler(BaseHTTPRequestHandler):
         return parsed.path, qs, cid
 
     def _json(self, code, payload):
+        body = json.dumps(payload).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
         self.end_headers()
-        self.wfile.write(json.dumps(payload).encode("utf-8"))
+        self.wfile.write(body)
 
     def _authorized(self, qs):
         if not API_TOKEN:
@@ -439,6 +677,41 @@ class RelayHandler(BaseHTTPRequestHandler):
                         "activeForwarders": active_summary,
                     },
                 )
+        elif path == "/api/status":
+            if not self._authorized(qs):
+                return self._json(401, {"ok": False, "error": "Unauthorized"})
+            with lock:
+                _, c = get_client(cid)
+                slate_started = c.get("slate_started_at")
+                hold_mode = bool(
+                    not c.get("input_is_live")
+                    and c.get("session_was_live")
+                    and slate_started is not None
+                    and (time.time() - slate_started) < MAX_SLATE_HOLD_SECONDS
+                )
+                hold_rem = (
+                    max(0, int(MAX_SLATE_HOLD_SECONDS - (time.time() - slate_started)))
+                    if hold_mode and slate_started is not None
+                    else 0
+                )
+                dest_out = {}
+                for did, st in c.get("dest_statuses", {}).items():
+                    dest_out[did] = {
+                        "status": st.get("status", "connecting"),
+                        "errorCode": st.get("errorCode"),
+                        "error": st.get("error"),
+                    }
+                self._json(
+                    200,
+                    {
+                        "ok": True,
+                        "clientId": cid,
+                        "inputLive": bool(c.get("input_is_live")),
+                        "holdMode": hold_mode,
+                        "holdSecondsRemaining": hold_rem,
+                        "destinations": dest_out,
+                    },
+                )
         elif path == "/api/reports":
             if not self._authorized(qs):
                 return self._json(401, {"ok": False, "error": "Unauthorized"})
@@ -471,21 +744,20 @@ class RelayHandler(BaseHTTPRequestHandler):
                     self.send_header("Accept-Ranges", "bytes")
                     self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
                     self.send_header("Content-Length", str(length))
+                    self.send_header("Connection", "close")
                     self.send_header("Access-Control-Allow-Origin", "*")
                     self.end_headers()
-                    with open(target_file, "rb") as f:
-                        f.seek(start)
-                        self.wfile.write(f.read(length))
+                    _stream_file_range(self.wfile, target_file, start, length)
                 else:
                     self.send_response(200)
                     self.send_header("Content-Type", "video/mp4")
                     self.send_header("Accept-Ranges", "bytes")
                     self.send_header("Content-Length", str(size))
+                    self.send_header("Connection", "close")
                     self.send_header("Access-Control-Allow-Origin", "*")
                     self.send_header("Cache-Control", "no-store")
                     self.end_headers()
-                    with open(target_file, "rb") as f:
-                        self.wfile.write(f.read())
+                    _stream_file_range(self.wfile, target_file, 0, size)
             else:
                 self._json(404, {"ok": False, "error": "Slate not found"})
         else:
@@ -506,10 +778,21 @@ class RelayHandler(BaseHTTPRequestHandler):
                     _, c = get_client(cid)
                     if "destinations" in data:
                         c["destinations"] = data["destinations"]
+                        # Clear any cached error/backoff when destination config changes so updated keys test immediately
+                        new_urls = {
+                            (d.get("id") or d.get("name") or d.get("platform")): format_target_url(d)
+                            for d in data["destinations"]
+                            if d.get("enabled")
+                        }
+                        for did in list(c.get("dest_statuses", {}).keys()):
+                            if did not in new_urls or c["dest_statuses"][did].get("target_url") != new_urls.get(did):
+                                c["dest_statuses"].pop(did, None)
                     if "pauseSlate" in data:
                         c["pauseSlate"] = data["pauseSlate"]
                     if data.get("stopSession"):
                         c["session_was_live"] = False
+                        c["slate_started_at"] = None
+                        c["dest_statuses"] = {}
                     save_state()
                 sync_all_clients()
                 self._json(
@@ -579,6 +862,6 @@ if __name__ == "__main__":
     ensure_standard_slate()
     t = threading.Thread(target=monitor_loop, daemon=True)
     t.start()
-    srv = HTTPServer(("0.0.0.0", API_PORT), RelayHandler)
-    log(f"Multi-Streams Multi-Tenant Bonding Relay API listening on 0.0.0.0:{API_PORT}")
+    srv = RelayHTTPServer(("0.0.0.0", API_PORT), RelayHandler)
+    log(f"Multi-Streams Multi-Tenant Bonding Relay API (threaded) listening on 0.0.0.0:{API_PORT}")
     srv.serve_forever()

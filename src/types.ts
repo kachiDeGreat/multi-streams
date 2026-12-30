@@ -70,6 +70,7 @@ export interface AppConfig {
 export interface DestinationRuntimeStatus {
   status: "connecting" | "live" | "error";
   bitrateMbps: number;
+  errorCode?: string | null;
   error?: string | null;
 }
 
@@ -88,6 +89,9 @@ export interface EngineState {
   activeStreamKey: string;
   ingestUrl: string;
   srtlaAvailable: boolean;
+  cloudHoldActive?: boolean;
+  cloudHoldSecondsRemaining?: number;
+  relayError?: string | null;
   destinationStatuses: Record<string, DestinationRuntimeStatus>;
   logs: LogEntry[];
 }

@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { FaYoutube, FaFacebook } from "react-icons/fa";
-import { Video, Plus, Play, Pause, Loader2 } from "lucide-react";
+import { Video, Plus, Play, Pause, Loader2, AlertCircle } from "lucide-react";
 import type { AppConfig, Destination, EngineState } from "../types";
 import { DestinationSlideModal } from "../components/DestinationSlideModal";
 import styles from "../styles/AppShell.module.css";
@@ -129,9 +129,22 @@ export function DestinationsView({
             const isDestLive = engine.isLive && dest.enabled && rtStatus?.status === "live";
             const isConnecting =
               engine.isLive && dest.enabled && rtStatus?.status === "connecting";
+            const isDestError =
+              engine.isLive && dest.enabled && rtStatus?.status === "error";
 
             return (
-              <div key={dest.id} className={styles.listRow}>
+              <div
+                key={dest.id}
+                className={styles.listRow}
+                style={
+                  isDestError
+                    ? {
+                        background: "rgba(239, 68, 68, 0.06)",
+                        boxShadow: "inset 3px 0 0 #ef4444",
+                      }
+                    : undefined
+                }
+              >
                 <div className={styles.listRowLeft}>
                   <div className={styles.platformIconBox}>
                     <PlatformIcon platform={dest.platform} />
@@ -160,7 +173,21 @@ export function DestinationsView({
                         className={styles.rowLiveTag}
                         style={{ color: "var(--accent)" }}
                       >
-                        Starting...
+                        Connecting...
+                      </div>
+                    )}
+                    {isDestError && (
+                      <div
+                        className={styles.rowLiveTag}
+                        style={{
+                          color: "#f87171",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: "5px",
+                        }}
+                      >
+                        <AlertCircle size={12} />
+                        <span>{rtStatus?.error || "This stream key is wrong — check your key in Edit."}</span>
                       </div>
                     )}
                   </div>

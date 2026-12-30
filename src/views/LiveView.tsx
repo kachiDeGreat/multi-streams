@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { FaYoutube, FaFacebook } from "react-icons/fa";
-import { Radio, Check, Copy, Eye, EyeOff, Plus } from "lucide-react";
+import { Radio, Check, Copy, Eye, EyeOff, Plus, AlertCircle, PauseCircle } from "lucide-react";
 import type { AppConfig, Destination, EngineState, NetworkSnapshot } from "../types";
 import { LinkSpeedChart } from "../components/LinkSpeedChart";
 import { LINK_COLORS, formatDataUsage } from "../utils/format";
@@ -11,6 +11,7 @@ interface LiveViewProps {
   engine: EngineState;
   network: NetworkSnapshot;
   onToggleDestination: (id: string) => void;
+  onStopBroadcast?: () => void;
   onNavigate: (tab: "live" | "links" | "destinations" | "settings" | "help") => void;
 }
 
@@ -32,6 +33,7 @@ export function LiveView({
   engine,
   network,
   onToggleDestination,
+  onStopBroadcast,
   onNavigate,
 }: LiveViewProps) {
   const [copiedField, setCopiedField] = useState<"url" | "key" | null>(null);
@@ -48,6 +50,10 @@ export function LiveView({
 
   // STATE B: LIVE STREAMING VIEW (Multi-color total graph + upload speed + data used)
   if (engine.isLive) {
+    const failedDests = enabledDests.filter(
+      (d) => engine.destinationStatuses[d.id]?.status === "error"
+    );
+
     return (
       <>
         <div className={styles.liveOnStrip}>
@@ -56,13 +62,43 @@ export function LiveView({
               LIVE ON
             </span>
             {enabledDests.length > 0 ? (
-              enabledDests.map((d) => (
-                <span key={d.id} className={styles.liveDestChip}>
-                  <span className={styles.dotGreen} />
-                  <PlatformIcon platform={d.platform} />
-                  {d.name}
-                </span>
-              ))
+              enabledDests.map((d) => {
+                const st = engine.destinationStatuses[d.id];
+                const isErr = st?.status === "error";
+                const isConn = !st || st.status === "connecting";
+                return (
+                  <span
+                    key={d.id}
+                    className={styles.liveDestChip}
+                    style={
+                      isErr
+                        ? {
+                            borderColor: "rgba(239, 68, 68, 0.55)",
+                            background: "rgba(239, 68, 68, 0.12)",
+                            color: "#fca5a5",
+                          }
+                        : undefined
+                    }
+                  >
+                    <span
+                      className={isErr ? styles.dotAmber : isConn ? styles.dotAmber : styles.dotGreen}
+                      style={isErr ? { backgroundColor: "#ef4444" } : undefined}
+                    />
+                    <PlatformIcon platform={d.platform} />
+                    {d.name}
+                    {isErr && (
+                      <span style={{ fontSize: "0.7rem", fontWeight: 700, color: "#f87171" }}>
+                        · {st?.errorCode === "unreachable" ? "Server unreachable" : "Wrong stream key"}
+                      </span>
+                    )}
+                    {isConn && (
+                      <span style={{ fontSize: "0.7rem", color: "var(--accent)" }}>
+                        · Connecting...
+                      </span>
+                    )}
+                  </span>
+                );
+              })
             ) : (
               <span style={{ fontSize: "0.8rem", color: "var(--text-secondary)" }}>
                 No destinations switched on yet
@@ -77,6 +113,43 @@ export function LiveView({
             Destinations
           </button>
         </div>
+
+        {(failedDests.length > 0 || engine.relayError) && (
+          <div
+            className={styles.card}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "12px",
+              borderColor: "rgba(239, 68, 68, 0.45)",
+              background: "rgba(239, 68, 68, 0.08)",
+              padding: "12px 14px",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "flex-start", gap: "10px" }}>
+              <AlertCircle size={17} color="#f87171" style={{ marginTop: "2px", flexShrink: 0 }} />
+              <div style={{ fontSize: "0.8rem", color: "#fecaca", lineHeight: 1.45 }}>
+                {engine.relayError && <div>{engine.relayError}</div>}
+                {failedDests.map((d) => (
+                  <div key={d.id}>
+                    <strong>{d.name}:</strong>{" "}
+                    {engine.destinationStatuses[d.id]?.error ||
+                      "This stream key is wrong — check your key in Destinations."}
+                  </div>
+                ))}
+              </div>
+            </div>
+            <button
+              type="button"
+              className={styles.btnOutline}
+              style={{ borderColor: "rgba(239, 68, 68, 0.45)", color: "#fca5a5", flexShrink: 0 }}
+              onClick={() => onNavigate("destinations")}
+            >
+              Fix key
+            </button>
+          </div>
+        )}
 
         {/* 3-Column KPI Strip: Sending Speed | Total Data Used | Links Good */}
         <div
@@ -123,8 +196,46 @@ export function LiveView({
   }
 
   // STATE A: READY / WAITING FOR ENCODER VIEW
+  const holdMinsLeft = Math.max(
+    1,
+    Math.ceil((engine.cloudHoldSecondsRemaining || 0) / 60)
+  );
+
   return (
     <>
+      {engine.cloudHoldActive && (
+        <div
+          className={styles.card}
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "12px",
+            borderColor: "rgba(245, 158, 11, 0.42)",
+            background: "rgba(245, 158, 11, 0.08)",
+            padding: "12px 14px",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "flex-start", gap: "10px" }}>
+            <PauseCircle size={17} color="#fbbf24" style={{ marginTop: "2px", flexShrink: 0 }} />
+            <div style={{ fontSize: "0.8rem", color: "#fde68a", lineHeight: 1.45 }}>
+              <strong>Holding broadcast with &ldquo;We&rsquo;ll be right back&rdquo;</strong>{" "}
+              ({holdMinsLeft} min left) — Start streaming in OBS to resume seamlessly, or end it now.
+            </div>
+          </div>
+          {onStopBroadcast && (
+            <button
+              type="button"
+              className={styles.stopButton}
+              style={{ flexShrink: 0 }}
+              onClick={onStopBroadcast}
+            >
+              End Broadcast
+            </button>
+          )}
+        </div>
+      )}
+
       <div>
         <h1 className={styles.pageTitle}>
           {enabledDests.length > 0

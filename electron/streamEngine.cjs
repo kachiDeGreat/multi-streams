@@ -183,6 +183,16 @@ class StreamEngine extends EventEmitter {
 
     this.logs = [];
     this.statusTimer = null;
+    this.cloudStatusTimer = null;
+    this.relaySyncRetryTimer = null;
+    this.cloudDestStatuses = {};
+    this.cloudHoldActive = false;
+    this.cloudHoldSecondsRemaining = 0;
+    this.holdGraceUntil = 0;
+    this.relayError = null;
+    this.reportedDestErrors = new Map();
+    this.lastDestSignatures = new Map();
+    this.localDestErrors = new Map();
   }
 
   addLog(level, message) {
@@ -282,15 +292,30 @@ class StreamEngine extends EventEmitter {
           ? sessionOrId.streamPath || `/${sessionOrId.streamApp || "live"}/${sessionOrId.streamName || "stream"}`
           : maybeStreamPath || "/live/stream";
 
+      // Eliminate node-media-server v4's 30-second post-disconnect grace delay so clicking
+      // "Stop Streaming" in OBS stops Multi-Streams cleanly right away (no false 0.0 Mbps drop alert),
+      // while AWS automatically holds YouTube/Facebook with the "We'll be right back" slate!
+      if (sessionOrId && typeof sessionOrId === "object" && sessionOrId.broadcast) {
+        sessionOrId.broadcast.publishGraceMs = 0;
+      }
+
       const key = (StreamPath || "").split("/").pop() || "stream";
       this.ingestSessionId = id;
       this.activeStreamPath = StreamPath;
       this.activeStreamKey = key;
       this.isIngestLive = true;
       this.liveStartedAt = Date.now();
+      this.cloudHoldActive = false;
+      this.cloudHoldSecondsRemaining = 0;
+      this.holdGraceUntil = 0;
+      this.cloudDestStatuses = {};
+      this.reportedDestErrors.clear();
+      this.lastDestSignatures.clear();
+      this.localDestErrors.clear();
 
       this.addLog("info", `Encoder connected on rtmp://127.0.0.1${StreamPath}`);
       this.syncOutputs();
+      this.startCloudStatusPolling();
       this.emitState();
     });
 
@@ -308,11 +333,26 @@ class StreamEngine extends EventEmitter {
       this.liveStartedAt = null;
       this.ingestSessionId = null;
       this.bondedBitrateMbps = 0;
+      this.cloudDestStatuses = {};
+      this.reportedDestErrors.clear();
+      this.lastDestSignatures.clear();
+      this.localDestErrors.clear();
 
-      this.addLog("warn", `Encoder disconnected (${StreamPath || "live"})`);
+      this.addLog("info", `Encoder stopped (${StreamPath || "live"})`);
       this.stopAllForwarders();
       this.stopBondedPipeline();
       this.emitState();
+
+      // Keep polling AWS briefly (~8s) so we catch MediaMTX flipping into pause-slate holdMode (~2-3s after SRT stops)
+      const cfg = this.getConfig();
+      if (cfg.mode === "bonded" && cfg.relay?.host && cfg.pauseSlate?.enabled !== false && (cfg.destinations || []).some((d) => d.enabled)) {
+        this.holdGraceUntil = Date.now() + 8000;
+        this.startCloudStatusPolling();
+        setTimeout(() => this.pollCloudStatus(), 2500);
+      } else {
+        this.holdGraceUntil = 0;
+        this.stopCloudStatusPolling();
+      }
     });
 
     try {
@@ -330,6 +370,11 @@ class StreamEngine extends EventEmitter {
   stopAll() {
     this.stopAllForwarders();
     this.stopBondedPipeline();
+    this.stopCloudStatusPolling();
+    if (this.relaySyncRetryTimer) {
+      clearTimeout(this.relaySyncRetryTimer);
+      this.relaySyncRetryTimer = null;
+    }
     if (this.statusTimer) {
       clearInterval(this.statusTimer);
       this.statusTimer = null;
@@ -359,12 +404,27 @@ class StreamEngine extends EventEmitter {
     const cfg = this.getConfig();
     this.stopAllForwarders();
     this.stopBondedPipeline();
+    this.stopCloudStatusPolling();
+    if (this.relaySyncRetryTimer) {
+      clearTimeout(this.relaySyncRetryTimer);
+      this.relaySyncRetryTimer = null;
+    }
     this.isIngestLive = false;
     this.activeStreamPath = null;
-    this.streamStartedAt = null;
+    this.activeStreamKey = null;
+    this.liveStartedAt = null;
+    this.ingestSessionId = null;
     this.bondedBitrateMbps = 0;
     this.srtlaPerIpMbps = {};
     this.srtlaPerIpBytes = {};
+    this.cloudDestStatuses = {};
+    this.cloudHoldActive = false;
+    this.cloudHoldSecondsRemaining = 0;
+    this.holdGraceUntil = 0;
+    this.relayError = null;
+    this.reportedDestErrors.clear();
+    this.lastDestSignatures.clear();
+    this.localDestErrors.clear();
     if (cfg.relay?.host) {
       this.syncBondedRelayDestinations({ ...cfg, stopSession: true });
     }
@@ -385,6 +445,24 @@ class StreamEngine extends EventEmitter {
 
     if (cfg.mode === "bonded") {
       this.stopAllForwarders();
+      // Immediately clear cached error state for any destination whose key/URL/toggle changed
+      const activeIds = new Set();
+      for (const dest of cfg.destinations || []) {
+        activeIds.add(dest.id);
+        const sig = `${dest.enabled ? "1" : "0"}|${(dest.rtmpUrl || "").trim()}|${(dest.streamKey || "").trim()}`;
+        if (this.lastDestSignatures.get(dest.id) !== sig) {
+          this.lastDestSignatures.set(dest.id, sig);
+          delete this.cloudDestStatuses[dest.id];
+          this.reportedDestErrors.delete(dest.id);
+        }
+      }
+      for (const id of Array.from(this.lastDestSignatures.keys())) {
+        if (!activeIds.has(id)) {
+          this.lastDestSignatures.delete(id);
+          delete this.cloudDestStatuses[id];
+          this.reportedDestErrors.delete(id);
+        }
+      }
       this.syncBondedRelayDestinations(cfg);
       this.ensureBondedPipeline(cfg);
     } else {
@@ -406,7 +484,14 @@ class StreamEngine extends EventEmitter {
       }
     }
 
-    // 1. Stop removed/disabled/changed forwarders
+    // 1. Stop removed/disabled/changed forwarders and clear stale local errors on edit/toggle
+    for (const [destId, errInfo] of Array.from(this.localDestErrors.entries())) {
+      const expected = enabledMap.get(destId);
+      if (!expected || expected.targetUrl !== errInfo.targetUrl) {
+        this.localDestErrors.delete(destId);
+        this.reportedDestErrors.delete(destId);
+      }
+    }
     for (const [destId, info] of this.forwarders.entries()) {
       const expected = enabledMap.get(destId);
       if (!expected || expected.targetUrl !== info.targetUrl) {
@@ -417,7 +502,7 @@ class StreamEngine extends EventEmitter {
     // 2. Start missing enabled forwarders (zero interruption to existing ones or OBS!)
     const sourceUrl = `rtmp://127.0.0.1:1935${this.activeStreamPath}`;
     for (const [destId, { dest, targetUrl }] of enabledMap.entries()) {
-      if (!this.forwarders.has(destId)) {
+      if (!this.forwarders.has(destId) && !this.localDestErrors.has(destId)) {
         this.startForwarder(dest, sourceUrl, targetUrl);
       }
     }
@@ -446,10 +531,14 @@ class StreamEngine extends EventEmitter {
       proc,
       destId: dest.id,
       name: dest.name || dest.platform,
+      platform: dest.platform,
+      streamKey: dest.streamKey || "",
       targetUrl,
       status: "connecting",
       bitrateMbps: 0,
       error: null,
+      startedAt: Date.now(),
+      stderrTail: "",
     };
 
     this.forwarders.set(dest.id, entry);
@@ -457,6 +546,7 @@ class StreamEngine extends EventEmitter {
 
     proc.stderr.on("data", (chunk) => {
       const text = chunk.toString();
+      entry.stderrTail = (entry.stderrTail + text).slice(-2500);
       const match = text.match(/bitrate=\s*([\d.]+)\s*kbits\/s/i);
       if (match) {
         const kbps = parseFloat(match[1]);
@@ -464,6 +554,8 @@ class StreamEngine extends EventEmitter {
           entry.bitrateMbps = Number((kbps / 1000).toFixed(2));
           if (entry.status !== "live") {
             entry.status = "live";
+            this.localDestErrors.delete(dest.id);
+            this.reportedDestErrors.delete(dest.id);
             this.addLog("info", `${entry.name} is now LIVE (${entry.bitrateMbps} Mbps)`);
           }
         }
@@ -474,6 +566,39 @@ class StreamEngine extends EventEmitter {
       if (this.forwarders.get(dest.id)?.proc === proc) {
         this.forwarders.delete(dest.id);
         if (code !== 0 && code !== null && this.isIngestLive) {
+          const lower = entry.stderrTail.toLowerCase();
+          const runtimeMs = Date.now() - entry.startedAt;
+          const isLocalInputErr =
+            lower.includes("error opening input") ||
+            lower.includes("rtmp://127.0.0.1:1935");
+          if (!isLocalInputErr) {
+            const isUnreachable =
+              lower.includes("failed to resolve hostname") ||
+              lower.includes("connection refused") ||
+              lower.includes("timed out");
+            const errorCode = isUnreachable ? "unreachable" : "invalid_stream_key";
+            const errorMsg = isUnreachable
+              ? `Could not reach ${entry.name} server — check the RTMP URL.`
+              : `This stream key is wrong — ${entry.name} rejected the stream. Click Edit to check your key.`;
+            if (runtimeMs < 10000 || lower.includes("input/output error") || lower.includes("rejected") || lower.includes("badname") || isUnreachable) {
+              this.localDestErrors.set(dest.id, {
+                targetUrl: entry.targetUrl,
+                errorCode,
+                error: errorMsg,
+              });
+              const sig = `${errorCode}:${entry.streamKey}`;
+              if (this.reportedDestErrors.get(dest.id) !== sig) {
+                this.reportedDestErrors.set(dest.id, sig);
+                this.emit("dest-error", {
+                  destId: dest.id,
+                  name: entry.name,
+                  platform: entry.platform,
+                  errorCode,
+                  error: errorMsg,
+                });
+              }
+            }
+          }
           this.addLog("error", `${entry.name} disconnected (exit code ${code})`);
         }
         this.emitState();
@@ -661,20 +786,132 @@ class StreamEngine extends EventEmitter {
             ? { Authorization: `Bearer ${cfg.relay.apiToken}` }
             : {}),
         },
-        timeout: 4000,
+        timeout: 4500,
       },
       (res) => {
         res.resume();
         if (res.statusCode && res.statusCode < 300) {
+          this.relayError = null;
           this.addLog("info", "Synced destinations to Cloud Bonding Relay.");
+          if (this.isIngestLive && !cfg.stopSession) {
+            setTimeout(() => this.pollCloudStatus(), 1500);
+          }
+        } else {
+          this.relayError = `Cloud Relay returned HTTP ${res.statusCode}. Retrying...`;
+          this.scheduleRelaySyncRetry();
         }
+        this.emitState();
       }
     );
+    req.on("timeout", () => {
+      req.destroy(new Error("Request timed out"));
+    });
     req.on("error", (err) => {
       this.addLog("warn", `Cloud Relay unreachable: ${err.message}`);
+      if (this.isIngestLive && !cfg.stopSession) {
+        this.relayError = "Could not reach Cloud Relay to sync destinations — retrying...";
+        this.scheduleRelaySyncRetry();
+        this.emitState();
+      }
     });
     req.write(payload);
     req.end();
+  }
+
+  scheduleRelaySyncRetry() {
+    if (this.relaySyncRetryTimer || !this.isIngestLive) return;
+    this.relaySyncRetryTimer = setTimeout(() => {
+      this.relaySyncRetryTimer = null;
+      if (this.isIngestLive) {
+        this.syncBondedRelayDestinations(this.getConfig());
+      }
+    }, 5000);
+  }
+
+  startCloudStatusPolling() {
+    if (this.cloudStatusTimer) return;
+    this.pollCloudStatus();
+    this.cloudStatusTimer = setInterval(() => {
+      if (!this.isIngestLive && !this.cloudHoldActive && Date.now() > this.holdGraceUntil) {
+        this.stopCloudStatusPolling();
+        return;
+      }
+      this.pollCloudStatus();
+    }, 2000);
+  }
+
+  stopCloudStatusPolling() {
+    if (this.cloudStatusTimer) {
+      clearInterval(this.cloudStatusTimer);
+      this.cloudStatusTimer = null;
+    }
+  }
+
+  pollCloudStatus() {
+    const cfg = this.getConfig();
+    if (cfg.mode !== "bonded" || !cfg.relay?.host) return;
+    const cid = encodeURIComponent(cfg.clientId || "live");
+    const req = http.get(
+      {
+        hostname: cfg.relay.host,
+        port: cfg.relay.apiPort || 8090,
+        path: `/api/status?clientId=${cid}`,
+        headers: cfg.relay.apiToken
+          ? { Authorization: `Bearer ${cfg.relay.apiToken}` }
+          : {},
+        timeout: 3500,
+      },
+      (res) => {
+        let raw = "";
+        res.on("data", (c) => (raw += c));
+        res.on("end", () => {
+          if (res.statusCode !== 200) return;
+          try {
+            const parsed = JSON.parse(raw);
+            if (!parsed?.ok) return;
+            this.relayError = null;
+            this.cloudHoldActive = Boolean(parsed.holdMode && !this.isIngestLive);
+            this.cloudHoldSecondsRemaining = Number(parsed.holdSecondsRemaining || 0);
+            const nextStatuses = parsed.destinations || {};
+            this.cloudDestStatuses = nextStatuses;
+
+            // Emit desktop alert once when a destination fails (e.g., wrong stream key)
+            for (const dest of cfg.destinations || []) {
+              if (!dest.enabled) {
+                this.reportedDestErrors.delete(dest.id);
+                continue;
+              }
+              const st = nextStatuses[dest.id];
+              if (st && st.status === "error" && st.error) {
+                const sig = `${st.errorCode || "err"}:${dest.streamKey}`;
+                if (this.reportedDestErrors.get(dest.id) !== sig) {
+                  this.reportedDestErrors.set(dest.id, sig);
+                  this.addLog("error", `${dest.name}: ${st.error}`);
+                  this.emit("dest-error", {
+                    destId: dest.id,
+                    name: dest.name || dest.platform,
+                    platform: dest.platform,
+                    errorCode: st.errorCode || "invalid_stream_key",
+                    error: st.error,
+                  });
+                }
+              } else if (st && st.status === "live") {
+                this.reportedDestErrors.delete(dest.id);
+              }
+            }
+
+            if (!this.isIngestLive && !this.cloudHoldActive && Date.now() > this.holdGraceUntil) {
+              this.stopCloudStatusPolling();
+            }
+            this.emitState();
+          } catch {
+            // ignore parse failure
+          }
+        });
+      }
+    );
+    req.on("timeout", () => req.destroy());
+    req.on("error", () => {});
   }
 
   getState() {
@@ -687,10 +924,29 @@ class StreamEngine extends EventEmitter {
       totalSendingMbps = this.bondedBitrateMbps > 0 ? this.bondedBitrateMbps : netTotal;
       for (const dest of cfg.destinations || []) {
         if (dest.enabled) {
-          destStatuses[dest.id] = {
-            status: "live",
-            bitrateMbps: totalSendingMbps,
-          };
+          const cloudSt = this.cloudDestStatuses[dest.id];
+          if (cloudSt) {
+            destStatuses[dest.id] = {
+              status: cloudSt.status || "connecting",
+              bitrateMbps: cloudSt.status === "live" ? totalSendingMbps : 0,
+              errorCode: cloudSt.errorCode || null,
+              error: cloudSt.error || null,
+            };
+          } else if (!(dest.streamKey || "").trim()) {
+            destStatuses[dest.id] = {
+              status: "error",
+              bitrateMbps: 0,
+              errorCode: "invalid_stream_key",
+              error: `Stream key is missing for ${dest.name || dest.platform}.`,
+            };
+          } else {
+            destStatuses[dest.id] = {
+              status: "connecting",
+              bitrateMbps: 0,
+              errorCode: null,
+              error: null,
+            };
+          }
         }
       }
     } else {
@@ -698,9 +954,22 @@ class StreamEngine extends EventEmitter {
         destStatuses[destId] = {
           status: info.status,
           bitrateMbps: info.bitrateMbps,
+          errorCode: null,
           error: info.error,
         };
         totalSendingMbps = Math.max(totalSendingMbps, info.bitrateMbps);
+      }
+      if (this.isIngestLive) {
+        for (const [destId, errInfo] of this.localDestErrors.entries()) {
+          if (!destStatuses[destId]) {
+            destStatuses[destId] = {
+              status: "error",
+              bitrateMbps: 0,
+              errorCode: errInfo.errorCode,
+              error: errInfo.error,
+            };
+          }
+        }
       }
     }
 
@@ -719,6 +988,9 @@ class StreamEngine extends EventEmitter {
       srtlaAvailable: Boolean(this.srtlaSendPath),
       srtlaPerIpMbps: this.srtlaPerIpMbps,
       srtlaPerIpBytes: this.srtlaPerIpBytes,
+      cloudHoldActive: this.cloudHoldActive,
+      cloudHoldSecondsRemaining: this.cloudHoldSecondsRemaining,
+      relayError: this.relayError,
       destinationStatuses: destStatuses,
       logs: this.logs.slice(0, 30),
     };

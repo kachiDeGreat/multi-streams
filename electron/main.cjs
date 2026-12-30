@@ -486,6 +486,14 @@ app.whenReady().then(() => {
     sendToRenderer("engine:state", state);
   });
 
+  streamEngine.on("dest-error", ({ destId, name, errorCode, error }) => {
+    const title =
+      errorCode === "invalid_stream_key"
+        ? `${name}: Wrong Stream Key`
+        : `${name}: Destination Error`;
+    sendDesktopAlert(`dest-err-${destId}`, title, error, "error", 15000);
+  });
+
   networkMonitor.start();
   streamEngine.startIngestServer();
 
