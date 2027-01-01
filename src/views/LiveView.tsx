@@ -2,7 +2,7 @@ import { useState } from "react";
 import { FaYoutube, FaFacebook } from "react-icons/fa";
 import { Radio, Check, Copy, Eye, EyeOff, Plus, AlertCircle, PauseCircle } from "lucide-react";
 import type { AppConfig, Destination, EngineState, NetworkSnapshot } from "../types";
-import { LinkSpeedChart } from "../components/LinkSpeedChart";
+import { LinkSpeedChart, LinkSparkline } from "../components/LinkSpeedChart";
 import { LINK_COLORS, formatDataUsage } from "../utils/format";
 import styles from "../styles/AppShell.module.css";
 
@@ -88,7 +88,12 @@ export function LiveView({
                     {d.name}
                     {isErr && (
                       <span style={{ fontSize: "0.7rem", fontWeight: 700, color: "#f87171" }}>
-                        · {st?.errorCode === "unreachable" ? "Server unreachable" : "Wrong stream key"}
+                        ·{" "}
+                        {st?.errorCode === "unreachable"
+                          ? "Server unreachable"
+                          : st?.errorCode === "worker_error"
+                          ? "Reconnecting..."
+                          : "Wrong stream key"}
                       </span>
                     )}
                     {isConn && (
@@ -160,7 +165,7 @@ export function LiveView({
             <span className={styles.cardLabel}>SENDING</span>
             <div className={styles.kpiValueRow}>
               <span className={styles.kpiBig}>
-                {engine.sendingMbps.toFixed(1)}
+                {(network.totalMbps > 0 ? network.totalMbps : engine.sendingMbps).toFixed(1)}
               </span>
               <span className={styles.kpiUnit}>Mbps</span>
             </div>
@@ -178,19 +183,82 @@ export function LiveView({
           <div className={styles.kpiCard}>
             <span className={styles.cardLabel}>LINKS GOOD</span>
             <div className={styles.kpiValueRow}>
-              <span className={styles.kpiBig}>{enabledLinks.length}</span>
+              <span className={styles.kpiBig}>
+                {enabledLinks.filter((l) => l.status !== "dropped").length}
+              </span>
               <span className={styles.kpiUnit}>of {network.links.length}</span>
             </div>
           </div>
         </div>
 
-        {/* Multi-Color Total System Graph */}
+        {/* Stacked Filled-Area System Graph (StreamVies Style) */}
         <LinkSpeedChart
           title="Link speed"
           links={network.links}
           history90s={network.history90s}
           history15m={network.history15m}
         />
+
+        {/* Per-Link Carrying Cards right underneath the Live Graph */}
+        {enabledLinks.length > 0 && (() => {
+          const recent45 = network.history90s.slice(-45);
+          const sharedSparkMax = Math.max(
+            2,
+            ...recent45.flatMap((p) =>
+              enabledLinks.map((l) => (p.perLinkMbps[l.id] ?? 0) * 1.15)
+            )
+          );
+          return (
+            <div className={styles.liveLinkCardsGrid}>
+              {enabledLinks.map((link, idx) => {
+                const color = LINK_COLORS[idx % LINK_COLORS.length];
+                const isNoInternet = link.status === "dropped";
+                return (
+                  <div key={link.id} className={styles.liveLinkCard}>
+                    <div className={styles.liveLinkCardTop}>
+                      <span className={styles.linkNameText} title={link.displayName}>
+                        {link.displayName}
+                      </span>
+                      <span
+                        className={styles.linkStatusBox}
+                        style={{
+                          color: isNoInternet ? "#f87171" : "var(--text-primary)",
+                          borderColor: isNoInternet ? "rgba(239,68,68,0.45)" : `${color}66`,
+                        }}
+                      >
+                        <span
+                          className={styles.linkStatusDot}
+                          style={{ backgroundColor: isNoInternet ? "var(--error)" : color }}
+                        />
+                        {isNoInternet ? "NO INTERNET" : `CARRYING ${link.sharePercent}%`}
+                      </span>
+                    </div>
+
+                    <div className={styles.liveLinkCardMetrics}>
+                      <div className={styles.liveLinkCardSpeed}>
+                        {link.uploadMbps.toFixed(1)}
+                        <span className={styles.linkMetricUnit}>Mbps</span>
+                      </div>
+                      <span className={styles.liveLinkCardUsed}>
+                        {formatDataUsage(link.usedBytes)}
+                      </span>
+                    </div>
+
+                    <div className={styles.linkSparkWrap}>
+                      <LinkSparkline
+                        linkId={link.id}
+                        color={isNoInternet ? "#ef4444" : color}
+                        history={network.history90s}
+                        scaleMax={sharedSparkMax}
+                        height={28}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })()}
       </>
     );
   }

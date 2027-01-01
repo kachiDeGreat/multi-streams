@@ -5,6 +5,8 @@ contextBridge.exposeInMainWorld("multiStreamsAPI", {
   updateConfig: (patch) => ipcRenderer.invoke("config:update", patch),
   saveDestinations: (destinations) => ipcRenderer.invoke("destinations:saveAll", destinations),
   toggleLink: (linkId, enabled) => ipcRenderer.invoke("links:toggle", linkId, enabled),
+  renameLink: (linkId, customName) => ipcRenderer.invoke("links:rename", linkId, customName),
+  setLinkCap: (linkId, capMbps) => ipcRenderer.invoke("links:setCap", linkId, capMbps),
   resetLinkUsage: () => ipcRenderer.invoke("links:resetUsage"),
   stopBroadcast: () => ipcRenderer.invoke("stream:stop"),
   pickSlateFile: () => ipcRenderer.invoke("slate:pickFile"),

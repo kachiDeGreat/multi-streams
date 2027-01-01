@@ -17,6 +17,7 @@ export interface NetworkLink {
   id: string;
   name: string;
   displayName: string;
+  defaultDisplayName?: string;
   networkName: string;
   type: LinkType;
   ip: string;
@@ -25,6 +26,8 @@ export interface NetworkLink {
   uploadMbps: number;
   usedBytes: number;
   sharePercent: number;
+  capMbps?: number | null;
+  reachable?: boolean | null;
 }
 
 export interface LinkHistoryPoint {
@@ -64,6 +67,8 @@ export interface AppConfig {
   relay: RelayConfig;
   pauseSlate: PauseSlateConfig;
   disabledLinkIds: string[];
+  linkNames?: Record<string, string>;
+  linkCaps?: Record<string, number>;
   destinations: Destination[];
 }
 
@@ -149,6 +154,14 @@ export interface MultiStreamsBridge {
     destinations: Destination[]
   ) => Promise<{ config: AppConfig; engine: EngineState }>;
   toggleLink: (linkId: string, enabled: boolean) => Promise<NetworkSnapshot>;
+  renameLink?: (
+    linkId: string,
+    customName: string
+  ) => Promise<{ config: AppConfig; network: NetworkSnapshot }>;
+  setLinkCap?: (
+    linkId: string,
+    capValue: number | "off" | null
+  ) => Promise<{ config: AppConfig; network: NetworkSnapshot }>;
   resetLinkUsage: () => Promise<NetworkSnapshot>;
   stopBroadcast: () => Promise<EngineState>;
   pickSlateFile: () => Promise<PauseSlateConfig | null>;

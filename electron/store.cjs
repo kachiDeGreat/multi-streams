@@ -26,6 +26,8 @@ const DEFAULT_CONFIG = {
     fileName: "",
   },
   disabledLinkIds: [],
+  linkNames: {},
+  linkCaps: {},
   destinations: [],
 };
 
@@ -58,6 +60,14 @@ function loadConfig() {
         disabledLinkIds: Array.isArray(parsed.disabledLinkIds)
           ? parsed.disabledLinkIds
           : [],
+        linkNames:
+          parsed.linkNames && typeof parsed.linkNames === "object"
+            ? parsed.linkNames
+            : {},
+        linkCaps:
+          parsed.linkCaps && typeof parsed.linkCaps === "object"
+            ? parsed.linkCaps
+            : {},
       };
       if (!parsed.clientId) {
         saveConfig(loaded);

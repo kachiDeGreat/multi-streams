@@ -77,12 +77,26 @@ function downloadFileWithRedirects(url, destPath, redirects = 0) {
 }
 
 function resolveFfmpegPath(userDataDir) {
+  const binName = process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg";
+  // 0. Check bundled app binary (e.g. macOS notarized libsrt-enabled FFmpeg inside Resources/bin/ffmpeg)
+  if (process.resourcesPath) {
+    const bundled = path.join(process.resourcesPath, "bin", binName);
+    if (fs.existsSync(bundled)) {
+      return bundled;
+    }
+  }
   // 1. Check app-managed auto-downloaded binary (<userData>/bin/ffmpeg)
   const managed = getManagedFfmpegPath(userDataDir);
   if (managed && fs.existsSync(managed)) {
     return managed;
   }
-  // 2. Check system PATH (if user already installed ffmpeg)
+  // 2. Check standard macOS Homebrew / Unix paths (Finder-launched GUI apps omit /opt/homebrew/bin from PATH)
+  if (process.platform === "darwin") {
+    for (const p of ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]) {
+      if (fs.existsSync(p)) return p;
+    }
+  }
+  // 3. Check system PATH (if user already installed ffmpeg)
   try {
     const whichCmd = process.platform === "win32" ? "where ffmpeg" : "which ffmpeg";
     const found = execSync(whichCmd, { stdio: ["ignore", "pipe", "ignore"] })
@@ -95,7 +109,7 @@ function resolveFfmpegPath(userDataDir) {
   } catch {
     // not in PATH
   }
-  // 3. Dev-mode fallback (ffmpeg-static in devDependencies)
+  // 4. Dev-mode fallback (ffmpeg-static in devDependencies)
   try {
     const raw = require("ffmpeg-static");
     if (raw) {
@@ -174,12 +188,15 @@ class StreamEngine extends EventEmitter {
     this.forwarders = new Map();
     // Bonded mode processes (FFmpeg -> local SRT -> srtla_send)
     this.srtBridgeProc = null;
+    this.srtBridgeStartTimer = null;
     this.srtlaProc = null;
     this.srtlaIpFile = path.join(os.tmpdir(), "multi-streams-srtla-ips.txt");
     this.bondedBitrateMbps = 0;
     this.srtlaPerIpMbps = {};
     this.srtlaPerIpBytes = {};
+    this.srtlaHealthyIps = [];
     this.srtlaLastStatTime = Date.now();
+    this.hadBondedSession = false;
 
     this.logs = [];
     this.statusTimer = null;
@@ -343,12 +360,12 @@ class StreamEngine extends EventEmitter {
       this.stopBondedPipeline();
       this.emitState();
 
-      // Keep polling AWS briefly (~8s) so we catch MediaMTX flipping into pause-slate holdMode (~2-3s after SRT stops)
+      // Keep polling AWS briefly (~14s) so we catch MediaMTX + 5s grace flipping into pause-slate holdMode (~7s after SRT stops)
       const cfg = this.getConfig();
       if (cfg.mode === "bonded" && cfg.relay?.host && cfg.pauseSlate?.enabled !== false && (cfg.destinations || []).some((d) => d.enabled)) {
-        this.holdGraceUntil = Date.now() + 8000;
+        this.holdGraceUntil = Date.now() + 14000;
         this.startCloudStatusPolling();
-        setTimeout(() => this.pollCloudStatus(), 2500);
+        setTimeout(() => this.pollCloudStatus(), 7500);
       } else {
         this.holdGraceUntil = 0;
         this.stopCloudStatusPolling();
@@ -398,6 +415,29 @@ class StreamEngine extends EventEmitter {
   }
 
   /**
+   * Clean async shutdown used on app quit: tells AWS to stop any live or
+   * "We'll be right back" holding session immediately so Facebook/YouTube stream
+   * keys are released before the app exits.
+   */
+  async stopAllAsync() {
+    const cfg = this.getConfig();
+    const needsCloudStop = Boolean(
+      cfg?.relay?.host && (this.isIngestLive || this.cloudHoldActive || this.hadBondedSession)
+    );
+    const healthyFallbackIp = this.srtlaHealthyIps[0] || null;
+    this.isIngestLive = false;
+    this.cloudHoldActive = false;
+    this.hadBondedSession = false;
+    this.stopAll();
+    if (needsCloudStop) {
+      await Promise.race([
+        this.syncBondedRelayDestinations({ ...cfg, stopSession: true }, healthyFallbackIp),
+        new Promise((r) => setTimeout(r, 2200)),
+      ]);
+    }
+  }
+
+  /**
    * Stops outgoing broadcast (drops active OBS ingest session or kills forwarders).
    */
   stopBroadcast() {
@@ -417,6 +457,8 @@ class StreamEngine extends EventEmitter {
     this.bondedBitrateMbps = 0;
     this.srtlaPerIpMbps = {};
     this.srtlaPerIpBytes = {};
+    this.srtlaHealthyIps = [];
+    this.hadBondedSession = false;
     this.cloudDestStatuses = {};
     this.cloudHoldActive = false;
     this.cloudHoldSecondsRemaining = 0;
@@ -637,9 +679,17 @@ class StreamEngine extends EventEmitter {
    */
   updateBondedIps() {
     const snap = this.networkMonitor.getSnapshot();
-    const activeIps = snap.links.filter((l) => l.enabled && l.ip).map((l) => l.ip);
+    const enabled = snap.links.filter((l) => l.enabled && l.ip);
+    const activeIps = enabled.map((l) => l.ip);
+    const ipCapMap = {};
+    for (const l of enabled) {
+      if (l.capMbps && l.capMbps > 0) {
+        ipCapMap[l.ip] = l.capMbps;
+      }
+    }
     try {
       if (this.srtlaSender) {
+        this.srtlaSender.setLinkCaps(ipCapMap);
         this.srtlaSender.updateIps(activeIps);
       }
     } catch {
@@ -654,7 +704,14 @@ class StreamEngine extends EventEmitter {
     }
 
     const snap = this.networkMonitor.getSnapshot();
-    const activeIps = snap.links.filter((l) => l.enabled && l.ip).map((l) => l.ip);
+    const enabled = snap.links.filter((l) => l.enabled && l.ip);
+    const activeIps = enabled.map((l) => l.ip);
+    const ipCapMap = {};
+    for (const l of enabled) {
+      if (l.capMbps && l.capMbps > 0) {
+        ipCapMap[l.ip] = l.capMbps;
+      }
+    }
 
     const sourceUrl = `rtmp://127.0.0.1:1935${this.activeStreamPath}`;
     const localSrtPort = 6000;
@@ -670,8 +727,9 @@ class StreamEngine extends EventEmitter {
         this.addLog(level, message);
       });
 
-      this.srtlaSender.on("stats", ({ perIpBytes, perIpMbps, totalMbps }) => {
+      this.srtlaSender.on("stats", ({ perIpBytes, perIpMbps, healthyIps, totalMbps }) => {
         this.srtlaPerIpMbps = perIpMbps;
+        this.srtlaHealthyIps = Array.isArray(healthyIps) ? healthyIps : [];
         for (const [ip, b] of Object.entries(perIpBytes)) {
           this.srtlaPerIpBytes[ip] = (this.srtlaPerIpBytes[ip] || 0) + b;
         }
@@ -680,18 +738,29 @@ class StreamEngine extends EventEmitter {
         }
       });
 
+      this.srtlaSender.setLinkCaps(ipCapMap);
       this.srtlaSender.start(activeIps);
+      this.hadBondedSession = true;
       this.addLog(
         "info",
         `SRTLA bonding active -> ${cfg.relay.host}:${cfg.relay.srtlaPort || 5000} (${activeIps.length} link(s))`
       );
     } else {
+      this.srtlaSender.setLinkCaps(ipCapMap);
       this.srtlaSender.updateIps(activeIps);
     }
 
-    if (!this.srtBridgeProc) {
+    const spawnSrtBridge = () => {
+      if (!this.isIngestLive || this.srtBridgeProc || !this.srtlaSender) return;
+      if (this.srtBridgeStartTimer) {
+        clearTimeout(this.srtBridgeStartTimer);
+        this.srtBridgeStartTimer = null;
+      }
       const clientPath = (cfg.clientId || "live").replace(/[^a-zA-Z0-9_-]/g, "");
-      const targetSrt = `srt://127.0.0.1:${localSrtPort}?mode=caller&latency=1000&streamid=publish:${clientPath}`;
+      // CRITICAL: FFmpeg SRT latency is in MICROSECONDS (3000000 = 3.0s real ARQ buffer!),
+      // giving plenty of cushion for seamless <1s multi-link failover over international RTT,
+      // and pkt_size=1316 (7x188B MPEG-TS) prevents UDP fragmentation & PES parsing corruption.
+      const targetSrt = `srt://127.0.0.1:${localSrtPort}?mode=caller&latency=3000000&rcvlatency=3000000&peerlatency=3000000&pkt_size=1316&connect_timeout=8000&streamid=publish:${clientPath}`;
 
       this.srtBridgeProc = spawn(
         this.ffmpegPath,
@@ -701,6 +770,8 @@ class StreamEngine extends EventEmitter {
           sourceUrl,
           "-c",
           "copy",
+          "-mpegts_flags",
+          "+resend_headers",
           "-f",
           "mpegts",
           targetSrt,
@@ -730,10 +801,36 @@ class StreamEngine extends EventEmitter {
           }, 1500);
         }
       });
+    };
+
+    if (!this.srtBridgeProc) {
+      if (this.srtlaSender.hasConnected) {
+        spawnSrtBridge();
+      } else if (!this.srtBridgeStartTimer) {
+        // Wait for first SRTLA REG3 (~400-600ms) so FFmpeg's very first SRT handshake succeeds cleanly
+        // (with a 2.5s fallback in case connectivity arrives shortly after)
+        this.srtlaSender.once("connected", (healthyIp) => {
+          if (healthyIp && !this.srtlaHealthyIps.includes(healthyIp)) {
+            this.srtlaHealthyIps = [healthyIp, ...this.srtlaHealthyIps];
+          }
+          spawnSrtBridge();
+          if (this.isIngestLive && this.relayError) {
+            this.syncBondedRelayDestinations(this.getConfig(), healthyIp);
+          }
+          if (this.isIngestLive) {
+            this.pollCloudStatus(healthyIp);
+          }
+        });
+        this.srtBridgeStartTimer = setTimeout(spawnSrtBridge, 2500);
+      }
     }
   }
 
   stopBondedPipeline() {
+    if (this.srtBridgeStartTimer) {
+      clearTimeout(this.srtBridgeStartTimer);
+      this.srtBridgeStartTimer = null;
+    }
     if (this.srtBridgeProc) {
       try {
         this.srtBridgeProc.kill("SIGTERM");
@@ -761,10 +858,39 @@ class StreamEngine extends EventEmitter {
     this.bondedBitrateMbps = 0;
     this.srtlaPerIpMbps = {};
     this.srtlaPerIpBytes = {};
+    this.srtlaHealthyIps = [];
   }
 
-  syncBondedRelayDestinations(cfg) {
-    if (!cfg.relay?.host) return;
+  /**
+   * Returns an adapter IP already proven to reach our AWS Cloud Relay:
+   * 1. Live healthy SRTLA link IP (actively receiving ACKs from AWS right now), or
+   * 2. Fastest idle-probed enabled link that reached AWS /api/speedtest.
+   * Pinning Relay HTTP control calls to this IP FIRST prevents an 8-second hang
+   * if a plugged-in no-data adapter hijacks Windows/macOS's default gateway!
+   */
+  getPreferredHealthyIp() {
+    if (this.srtlaHealthyIps && this.srtlaHealthyIps.length > 0) {
+      return this.srtlaHealthyIps[0];
+    }
+    if (this.networkMonitor) {
+      try {
+        const snap = this.networkMonitor.getSnapshot();
+        const links = snap.links || [];
+        const verified = links.find(
+          (l) => l.enabled && l.ip && l.status !== "dropped" && l.reachable === true
+        );
+        if (verified) return verified.ip;
+        const ready = links.find((l) => l.enabled && l.ip && l.status !== "dropped");
+        if (ready) return ready.ip;
+      } catch {
+        // ignore
+      }
+    }
+    return null;
+  }
+
+  syncBondedRelayDestinations(cfg, explicitLocalIp = null) {
+    if (!cfg.relay?.host) return Promise.resolve(false);
     const payload = JSON.stringify({
       clientId: cfg.clientId || "live",
       destinations: cfg.destinations || [],
@@ -773,49 +899,66 @@ class StreamEngine extends EventEmitter {
       ...(cfg.stopSession ? { stopSession: true } : {}),
     });
 
-    const req = http.request(
-      {
-        hostname: cfg.relay.host,
-        port: cfg.relay.apiPort || 8090,
-        path: "/api/sync-router",
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Content-Length": Buffer.byteLength(payload),
-          ...(cfg.relay.apiToken
-            ? { Authorization: `Bearer ${cfg.relay.apiToken}` }
-            : {}),
-        },
-        timeout: 4500,
-      },
-      (res) => {
-        res.resume();
-        if (res.statusCode && res.statusCode < 300) {
-          this.relayError = null;
-          this.addLog("info", "Synced destinations to Cloud Bonding Relay.");
-          if (this.isIngestLive && !cfg.stopSession) {
-            setTimeout(() => this.pollCloudStatus(), 1500);
+    const attempt = (localAddress) =>
+      new Promise((resolve) => {
+        const req = http.request(
+          {
+            hostname: cfg.relay.host,
+            port: cfg.relay.apiPort || 8090,
+            path: "/api/sync-router",
+            method: "POST",
+            ...(localAddress ? { localAddress } : {}),
+            headers: {
+              "Content-Type": "application/json",
+              "Content-Length": Buffer.byteLength(payload),
+              ...(cfg.relay.apiToken
+                ? { Authorization: `Bearer ${cfg.relay.apiToken}` }
+                : {}),
+            },
+            timeout: 8000,
+          },
+          (res) => {
+            res.resume();
+            if (res.statusCode && res.statusCode < 300) {
+              this.relayError = null;
+              this.addLog("info", "Synced destinations to Cloud Bonding Relay.");
+              if (this.isIngestLive && !cfg.stopSession) {
+                setTimeout(() => this.pollCloudStatus(), 900);
+                setTimeout(() => this.pollCloudStatus(), 2500);
+              }
+              this.emitState();
+              resolve(true);
+            } else {
+              resolve(false);
+            }
           }
-        } else {
-          this.relayError = `Cloud Relay returned HTTP ${res.statusCode}. Retrying...`;
-          this.scheduleRelaySyncRetry();
+        );
+        req.on("timeout", () => req.destroy(new Error("Request timed out")));
+        req.on("error", () => resolve(false));
+        req.write(payload);
+        req.end();
+      });
+
+    return (async () => {
+      // Try a proven healthy adapter IP FIRST (so a plugged-in no-data router/USB
+      // hijacking the OS default gateway NEVER causes an 8s delay or "Connecting..." stall!),
+      // then fall back to OS default route (or any newly-healthy SRTLA link).
+      const primaryIp = explicitLocalIp || this.getPreferredHealthyIp();
+      let ok = await attempt(primaryIp);
+      if (!ok) {
+        const secondaryIp = primaryIp ? null : this.getPreferredHealthyIp();
+        if (secondaryIp !== primaryIp) {
+          ok = await attempt(secondaryIp);
         }
-        this.emitState();
       }
-    );
-    req.on("timeout", () => {
-      req.destroy(new Error("Request timed out"));
-    });
-    req.on("error", (err) => {
-      this.addLog("warn", `Cloud Relay unreachable: ${err.message}`);
-      if (this.isIngestLive && !cfg.stopSession) {
+      if (!ok && this.isIngestLive && !cfg.stopSession) {
+        this.addLog("warn", "Cloud Relay unreachable — retrying...");
         this.relayError = "Could not reach Cloud Relay to sync destinations — retrying...";
         this.scheduleRelaySyncRetry();
         this.emitState();
       }
-    });
-    req.write(payload);
-    req.end();
+      return ok;
+    })();
   }
 
   scheduleRelaySyncRetry() {
@@ -847,19 +990,21 @@ class StreamEngine extends EventEmitter {
     }
   }
 
-  pollCloudStatus() {
+  pollCloudStatus(localAddress = null, isFallback = false) {
     const cfg = this.getConfig();
     if (cfg.mode !== "bonded" || !cfg.relay?.host) return;
     const cid = encodeURIComponent(cfg.clientId || "live");
+    const chosenIp = isFallback ? localAddress : (localAddress || this.getPreferredHealthyIp());
     const req = http.get(
       {
         hostname: cfg.relay.host,
         port: cfg.relay.apiPort || 8090,
         path: `/api/status?clientId=${cid}`,
+        ...(chosenIp ? { localAddress: chosenIp } : {}),
         headers: cfg.relay.apiToken
           ? { Authorization: `Bearer ${cfg.relay.apiToken}` }
           : {},
-        timeout: 3500,
+        timeout: 7000,
       },
       (res) => {
         let raw = "";
@@ -910,8 +1055,23 @@ class StreamEngine extends EventEmitter {
         });
       }
     );
-    req.on("timeout", () => req.destroy());
-    req.on("error", () => {});
+    const tryFallback = () => {
+      if (isFallback) return;
+      if (chosenIp) {
+        // Pinned IP failed -> fall back to OS default route
+        this.pollCloudStatus(null, true);
+      } else {
+        const healthy = this.getPreferredHealthyIp();
+        if (healthy) {
+          this.pollCloudStatus(healthy, true);
+        }
+      }
+    };
+    req.on("timeout", () => {
+      req.destroy();
+      tryFallback();
+    });
+    req.on("error", tryFallback);
   }
 
   getState() {
@@ -921,7 +1081,8 @@ class StreamEngine extends EventEmitter {
 
     if (cfg.mode === "bonded" && this.isIngestLive) {
       const netTotal = this.networkMonitor ? this.networkMonitor.getSnapshot().totalMbps : 0;
-      totalSendingMbps = this.bondedBitrateMbps > 0 ? this.bondedBitrateMbps : netTotal;
+      // Match the exact sum of carrying links so Link1 + Link2 + Link3 == top bar SENDING
+      totalSendingMbps = netTotal > 0 ? netTotal : this.bondedBitrateMbps;
       for (const dest of cfg.destinations || []) {
         if (dest.enabled) {
           const cloudSt = this.cloudDestStatuses[dest.id];
@@ -988,6 +1149,7 @@ class StreamEngine extends EventEmitter {
       srtlaAvailable: Boolean(this.srtlaSendPath),
       srtlaPerIpMbps: this.srtlaPerIpMbps,
       srtlaPerIpBytes: this.srtlaPerIpBytes,
+      srtlaHealthyIps: this.srtlaHealthyIps,
       cloudHoldActive: this.cloudHoldActive,
       cloudHoldSecondsRemaining: this.cloudHoldSecondsRemaining,
       relayError: this.relayError,

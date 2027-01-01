@@ -275,7 +275,10 @@ app.whenReady().then(() => {
   config = loadConfig();
 
   networkMonitor = new NetworkMonitor();
+  networkMonitor.setRelayConfig(config.relay);
   networkMonitor.setDisabledIds(config.disabledLinkIds || []);
+  networkMonitor.setCustomNames(config.linkNames || {});
+  networkMonitor.setLinkCaps(config.linkCaps || {});
 
   streamEngine = new StreamEngine(() => config, networkMonitor, app.getPath("userData"));
 
@@ -313,9 +316,12 @@ app.whenReady().then(() => {
     const st = streamEngine.getState();
     return {
       isLive: st.isLive,
+      mode: st.mode,
+      durationSeconds: st.durationSeconds || 0,
       streamMbps: st.sendingMbps,
       perIpMbps: st.srtlaPerIpMbps || {},
       perIpBytes: st.srtlaPerIpBytes || {},
+      healthyIps: st.srtlaHealthyIps || [],
     };
   });
 
@@ -503,7 +509,7 @@ app.whenReady().then(() => {
     engine: streamEngine.getState(),
     network: networkMonitor.getSnapshot(),
     reports: await fetchCloudReports(),
-    version: app.getVersion() || "1.0.0",
+    version: app.getVersion() || "1.1.0",
     platform: process.platform,
   }));
 
@@ -541,7 +547,10 @@ app.whenReady().then(() => {
         : config.pauseSlate,
     };
     saveConfig(config);
+    networkMonitor.setRelayConfig(config.relay);
     networkMonitor.setDisabledIds(config.disabledLinkIds || []);
+    networkMonitor.setCustomNames(config.linkNames || {});
+    networkMonitor.setLinkCaps(config.linkCaps || {});
     streamEngine.syncOutputs();
     return config;
   });
@@ -567,6 +576,48 @@ app.whenReady().then(() => {
       streamEngine.updateBondedIps();
     }
     return networkMonitor.getSnapshot();
+  });
+
+  ipcMain.handle("links:rename", (_evt, linkId, customName) => {
+    const nextNames = { ...(config.linkNames || {}) };
+    const clean = String(customName || "").trim().slice(0, 32);
+    if (clean) {
+      nextNames[linkId] = clean;
+    } else {
+      delete nextNames[linkId];
+    }
+    config = { ...config, linkNames: nextNames };
+    saveConfig(config);
+    networkMonitor.setCustomNames(nextNames);
+    return { config, network: networkMonitor.getSnapshot() };
+  });
+
+  ipcMain.handle("links:setCap", (_evt, linkId, capValue) => {
+    const disabled = new Set(config.disabledLinkIds || []);
+    const nextCaps = { ...(config.linkCaps || {}) };
+    if (capValue === "off") {
+      disabled.add(linkId);
+    } else {
+      disabled.delete(linkId);
+      const num = Number(capValue);
+      if (Number.isFinite(num) && num > 0) {
+        nextCaps[linkId] = num;
+      } else {
+        delete nextCaps[linkId];
+      }
+    }
+    config = {
+      ...config,
+      disabledLinkIds: Array.from(disabled),
+      linkCaps: nextCaps,
+    };
+    saveConfig(config);
+    networkMonitor.setDisabledIds(config.disabledLinkIds);
+    networkMonitor.setLinkCaps(nextCaps);
+    if (config.mode === "bonded" && streamEngine.isIngestLive) {
+      streamEngine.updateBondedIps();
+    }
+    return { config, network: networkMonitor.getSnapshot() };
   });
 
   ipcMain.handle("links:resetUsage", () => {
@@ -678,10 +729,17 @@ app.whenReady().then(() => {
   });
 });
 
-app.on("before-quit", () => {
+let isQuittingCleanly = false;
+app.on("before-quit", (e) => {
   updateSleepBlocker(false);
   if (networkMonitor) networkMonitor.stop();
-  if (streamEngine) streamEngine.stopAll();
+  if (streamEngine && !isQuittingCleanly) {
+    isQuittingCleanly = true;
+    e.preventDefault();
+    streamEngine.stopAllAsync().finally(() => {
+      app.quit();
+    });
+  }
 });
 
 app.on("window-all-closed", () => {

@@ -3,7 +3,7 @@
   "description": "Multi-Streams — Internet Bonding & Multistreaming Desktop App",
   "author": "Multi-Streams",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "main": "electron/main.cjs",
   "type": "module",
   "scripts": {

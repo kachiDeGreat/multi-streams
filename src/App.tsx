@@ -31,6 +31,8 @@ const INITIAL_CONFIG: AppConfig = {
   relay: { host: "", srtlaPort: 5000, apiPort: 8090, apiToken: "" },
   pauseSlate: { enabled: true, mode: "standard", filePath: "", fileName: "" },
   disabledLinkIds: [],
+  linkNames: {},
+  linkCaps: {},
   destinations: [],
 };
 
@@ -109,7 +111,7 @@ export function App() {
   const [config, setConfig] = useState<AppConfig>(() =>
     isElectron ? INITIAL_CONFIG : loadPreviewConfig()
   );
-  const [version, setVersion] = useState("1.0.0");
+  const [version, setVersion] = useState("1.1.0");
   const [reports, setReports] = useState<StreamReport[]>([]);
 
   const [engine, setEngine] = useState<EngineState>({
@@ -376,6 +378,63 @@ export function App() {
     }
   };
 
+  const handleRenameLink = async (linkId: string, customName: string) => {
+    if (window.multiStreamsAPI?.renameLink) {
+      const res = await window.multiStreamsAPI.renameLink(linkId, customName);
+      setConfig(res.config);
+      setNetwork(res.network);
+    } else {
+      const nextNames = { ...(config.linkNames || {}) };
+      if (customName) nextNames[linkId] = customName;
+      else delete nextNames[linkId];
+      const nextCfg = { ...config, linkNames: nextNames };
+      setConfig(nextCfg);
+      persistPreviewConfig(nextCfg);
+      setNetwork((prev) => ({
+        ...prev,
+        links: prev.links.map((l) =>
+          l.id === linkId
+            ? { ...l, displayName: customName || l.defaultDisplayName || l.name }
+            : l
+        ),
+      }));
+    }
+  };
+
+  const handleSetLinkCap = async (linkId: string, capValue: number | "off" | null) => {
+    if (window.multiStreamsAPI?.setLinkCap) {
+      const res = await window.multiStreamsAPI.setLinkCap(linkId, capValue);
+      setConfig(res.config);
+      setNetwork(res.network);
+    } else {
+      const nextCaps = { ...(config.linkCaps || {}) };
+      const disabled = new Set(config.disabledLinkIds || []);
+      if (capValue === "off") {
+        disabled.add(linkId);
+      } else {
+        disabled.delete(linkId);
+        if (capValue && capValue > 0) nextCaps[linkId] = capValue;
+        else delete nextCaps[linkId];
+      }
+      const nextCfg = { ...config, disabledLinkIds: Array.from(disabled), linkCaps: nextCaps };
+      setConfig(nextCfg);
+      persistPreviewConfig(nextCfg);
+      setNetwork((prev) => ({
+        ...prev,
+        links: prev.links.map((l) =>
+          l.id === linkId
+            ? {
+                ...l,
+                enabled: capValue !== "off",
+                status: capValue === "off" ? "disabled" : simLive ? "carrying" : "ready",
+                capMbps: capValue === "off" ? l.capMbps : capValue,
+              }
+            : l
+        ),
+      }));
+    }
+  };
+
   const handleResetLinkUsage = async () => {
     if (window.multiStreamsAPI) {
       const snap = await window.multiStreamsAPI.resetLinkUsage();
@@ -492,7 +551,7 @@ export function App() {
               <div className={styles.topMetricItem}>
                 <span className={styles.topMetricLabel}>SENDING</span>
                 <span className={styles.topMetricValue}>
-                  {engine.sendingMbps.toFixed(1)} Mbps
+                  {(network.totalMbps > 0 ? network.totalMbps : engine.sendingMbps).toFixed(1)} Mbps
                 </span>
               </div>
             </div>
@@ -636,6 +695,8 @@ export function App() {
               engine={engine}
               network={network}
               onToggleLink={handleToggleLink}
+              onRenameLink={handleRenameLink}
+              onSetLinkCap={handleSetLinkCap}
               onResetUsage={handleResetLinkUsage}
             />
           )}

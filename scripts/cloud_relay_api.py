@@ -69,6 +69,9 @@ def get_client(client_id):
             "pauseSlate": {"enabled": True, "mode": "standard"},
             "active_processes": {},
             "dest_statuses": {},
+            "ever_live_urls": set(),
+            "slate_failures": {},
+            "restart_after": {},
             "session_was_live": False,
             "input_is_live": False,
             "missing_ticks": 0,
@@ -392,15 +395,18 @@ def start_worker(client_id, client_state, dest_id, mode, target_url, video_forma
             "log_file": lf,
         }
         prev_st = client_state["dest_statuses"].get(dest_id)
-        if not prev_st or prev_st.get("target_url") != target_url or prev_st.get("status") != "error":
-            client_state["dest_statuses"][dest_id] = {
-                "status": "connecting",
-                "errorCode": None,
-                "error": None,
-                "consecutive_failures": 0,
-                "retry_after": 0,
-                "target_url": target_url,
-            }
+        if mode == "live":
+            if not prev_st or prev_st.get("target_url") != target_url:
+                client_state["dest_statuses"][dest_id] = {
+                    "status": "connecting",
+                    "errorCode": None,
+                    "error": None,
+                    "consecutive_failures": 0,
+                    "retry_after": 0,
+                    "target_url": target_url,
+                }
+            elif prev_st.get("status") not in ("error", "live"):
+                prev_st["status"] = "connecting"
         log(f"[ACTIVE:{client_id}:{mode.upper()}:{video_format}] {dest_id} -> {target_url} (PID {proc.pid})")
     except Exception as e:
         log(f"Failed starting worker {client_id}/{dest_id}: {e}")
@@ -411,17 +417,22 @@ def sync_all_clients():
     now = time.time()
     with lock:
         for cid, c in list(clients.items()):
-            if "dest_statuses" not in c:
-                c["dest_statuses"] = {}
+            c.setdefault("dest_statuses", {})
+            c.setdefault("ever_live_urls", set())
+            c.setdefault("slate_failures", {})
+            c.setdefault("restart_after", {})
 
             if cid in active_paths:
                 c["input_is_live"] = True
                 c["session_was_live"] = True
                 c["missing_ticks"] = 0
                 c["slate_started_at"] = None
+                c["slate_failures"] = {}
             else:
                 c["missing_ticks"] += 1
-                if c["missing_ticks"] >= 1:
+                # Wait 5 consecutive seconds before declaring input lost — prevents brief
+                # 1-3s network/SRT hiccups from tearing down Facebook/YouTube and flashing slate!
+                if c["missing_ticks"] >= 5:
                     c["input_is_live"] = False
 
             enabled_map = {}
@@ -447,25 +458,38 @@ def sync_all_clients():
             for did in list(c["dest_statuses"].keys()):
                 if not any((d.get("id") or d.get("name") or d.get("platform")) == did and d.get("enabled") for d in c["destinations"]):
                     c["dest_statuses"].pop(did, None)
+                    c["slate_failures"].pop(did, None)
+                    c["restart_after"].pop(did, None)
 
             if not enabled_map:
                 c["session_was_live"] = False
                 c["slate_started_at"] = None
+                c["ever_live_urls"] = set()
+                c["slate_failures"] = {}
 
             desired_mode = None
             if c["input_is_live"]:
                 desired_mode = "live"
             elif c["session_was_live"] and c["pauseSlate"].get("enabled", True) and enabled_map:
-                if c["slate_started_at"] is None:
-                    c["slate_started_at"] = now
-                    log(f"[{cid}] Input paused — holding stream with pause video (15 min max)")
-                if now - c["slate_started_at"] < MAX_SLATE_HOLD_SECONDS:
-                    desired_mode = "slate"
-                else:
-                    log(f"[{cid}] 15-minute holding timeout reached — ending paused broadcast.")
+                # If every enabled destination already rejected the slate 3x (broadcast ended or
+                # operator switched directly to OBS), stop holding automatically!
+                if all(c["slate_failures"].get(did, 0) >= 3 for did in enabled_map):
+                    log(f"[{cid}] All destinations rejected holding video — releasing stream keys cleanly.")
                     c["session_was_live"] = False
                     c["slate_started_at"] = None
+                    c["slate_failures"] = {}
                     desired_mode = None
+                else:
+                    if c["slate_started_at"] is None:
+                        c["slate_started_at"] = now
+                        log(f"[{cid}] Input paused — holding stream with pause video (15 min max)")
+                    if now - c["slate_started_at"] < MAX_SLATE_HOLD_SECONDS:
+                        desired_mode = "slate"
+                    else:
+                        log(f"[{cid}] 15-minute holding timeout reached — ending paused broadcast.")
+                        c["session_was_live"] = False
+                        c["slate_started_at"] = None
+                        desired_mode = None
 
             for did in list(c["active_processes"].keys()):
                 info = c["active_processes"][did]
@@ -473,34 +497,89 @@ def sync_all_clients():
                 exit_code = info["proc"].poll()
 
                 if exit_code is not None:
-                    # Worker exited on its own — classify why (e.g., wrong stream key!)
                     runtime_sec = max(0.0, now - info.get("started_at", now))
                     try:
                         info["log_file"].flush()
                     except Exception:
                         pass
+                    exited_mode = info["mode"]
+                    exited_url = info["target_url"]
+                    pname = info.get("platform_name") or "Platform"
+                    log_path = info.get("log_path")
+                    stop_worker(c, did)
+
+                    # Always pause 1.5s before reopening RTMP to the same key so Facebook/YouTube
+                    # finishes tearing down the previous TCP socket cleanly.
+                    c["restart_after"][did] = now + 1.5
+
+                    if exited_mode == "slate":
+                        # Never raise invalid_stream_key during holding slate; abort after 3 rejections
+                        # so AWS never fights OBS or hammers an ended broadcast.
+                        sf = c["slate_failures"].get(did, 0) + 1
+                        c["slate_failures"][did] = sf
+                        c["restart_after"][did] = now + 4.0
+                        if sf >= 3:
+                            log(f"[SLATE-STOP:{cid}:{did}] {pname} rejected holding video {sf}x — stopping slate.")
+                        continue
+
                     failure = None
-                    if desired_mode and expected and info["target_url"] == expected["url"]:
+                    if desired_mode == "live" and expected and exited_url == expected["url"]:
                         failure = classify_worker_failure(
-                            info.get("log_path"),
-                            info["target_url"],
-                            info.get("platform_name"),
+                            log_path,
+                            exited_url,
+                            pname,
                             cid,
                             runtime_sec,
                         )
-                    stop_worker(c, did)
                     if failure:
                         err_code, err_msg = failure
-                        prev_fail = c["dest_statuses"].get(did, {}).get("consecutive_failures", 0)
-                        c["dest_statuses"][did] = {
-                            "status": "error",
-                            "errorCode": err_code,
-                            "error": err_msg,
-                            "consecutive_failures": prev_fail + 1,
-                            "retry_after": now + 6.0,
-                            "target_url": info["target_url"],
-                        }
-                        log(f"[ERROR:{cid}:{did}] {err_code}: {err_msg}")
+                        prev_st = c["dest_statuses"].get(did, {})
+                        prev_fail = prev_st.get("consecutive_failures", 0) + 1
+                        was_ever_live = exited_url in c["ever_live_urls"]
+
+                        if was_ever_live:
+                            # This key ALREADY worked live in this session — NEVER falsely say "wrong key"!
+                            if prev_fail >= 3:
+                                c["dest_statuses"][did] = {
+                                    "status": "error",
+                                    "errorCode": "worker_error",
+                                    "error": f"{pname} connection interrupted — check if the broadcast is still open on {pname}. Retrying...",
+                                    "consecutive_failures": prev_fail,
+                                    "retry_after": now + 8.0,
+                                    "target_url": exited_url,
+                                }
+                                log(f"[WARN:{cid}:{did}] Previously-live stream disconnected {prev_fail}x on {pname}")
+                            else:
+                                c["dest_statuses"][did] = {
+                                    "status": "connecting",
+                                    "errorCode": None,
+                                    "error": None,
+                                    "consecutive_failures": prev_fail,
+                                    "retry_after": now + 2.5,
+                                    "target_url": exited_url,
+                                }
+                        elif err_code == "invalid_stream_key" and prev_fail < 2:
+                            # Require 2 consecutive fast rejections before screaming "wrong key"
+                            # so a single transient handshake hiccup never triggers a false alarm!
+                            c["dest_statuses"][did] = {
+                                "status": "connecting",
+                                "errorCode": None,
+                                "error": None,
+                                "consecutive_failures": prev_fail,
+                                "retry_after": now + 2.0,
+                                "target_url": exited_url,
+                            }
+                            log(f"[RETRY:{cid}:{did}] Initial {pname} rejection (attempt {prev_fail}) — retesting key in 2s")
+                        else:
+                            c["dest_statuses"][did] = {
+                                "status": "error",
+                                "errorCode": err_code,
+                                "error": err_msg,
+                                "consecutive_failures": prev_fail,
+                                "retry_after": now + 8.0,
+                                "target_url": exited_url,
+                            }
+                            log(f"[ERROR:{cid}:{did}] {err_code}: {err_msg}")
                     continue
 
                 if (
@@ -516,27 +595,41 @@ def sync_all_clients():
                     elif info["target_url"] != expected["url"]:
                         # Key or URL changed — clear previous error immediately so new key tests cleanly
                         c["dest_statuses"].pop(did, None)
+                        c["ever_live_urls"].discard(info["target_url"])
+                        c["restart_after"].pop(did, None)
+                    else:
+                        # Clean 1.5s handoff pause when switching live <-> slate or video format
+                        c["restart_after"][did] = now + 1.5
                     continue
 
-                # Worker is still running smoothly — promote to "live" once confirmed sending frames or alive >= 3.5s
-                st = c["dest_statuses"].get(did)
-                if not st or st.get("status") != "live":
-                    runtime_sec = now - info.get("started_at", now)
-                    cur_log = read_current_worker_log(info.get("log_path")) if runtime_sec >= 1.5 else ""
-                    has_frames = ("frame=" in cur_log and "Output #0" in cur_log)
-                    if has_frames or (runtime_sec >= 4.0 and "Output #0" in cur_log):
-                        c["dest_statuses"][did] = {
-                            "status": "live",
-                            "errorCode": None,
-                            "error": None,
-                            "consecutive_failures": 0,
-                            "retry_after": 0,
-                            "target_url": info["target_url"],
-                        }
+                # Worker is still running smoothly — promote to "live" as soon as Output #0 + frames flow
+                if info["mode"] == "live":
+                    st = c["dest_statuses"].get(did)
+                    if not st or st.get("status") != "live":
+                        runtime_sec = now - info.get("started_at", now)
+                        cur_log = read_current_worker_log(info.get("log_path")) if runtime_sec >= 0.5 else ""
+                        has_frames = ("frame=" in cur_log and "Output #0" in cur_log)
+                        if has_frames or (runtime_sec >= 2.5 and "Output #0" in cur_log):
+                            c["ever_live_urls"].add(info["target_url"])
+                            c["dest_statuses"][did] = {
+                                "status": "live",
+                                "errorCode": None,
+                                "error": None,
+                                "consecutive_failures": 0,
+                                "retry_after": 0,
+                                "target_url": info["target_url"],
+                            }
+                elif info["mode"] == "slate":
+                    if (now - info.get("started_at", now)) >= 4.0:
+                        c["slate_failures"][did] = 0
 
             if desired_mode:
                 for did, spec in enabled_map.items():
                     if did not in c["active_processes"]:
+                        if desired_mode == "slate" and c["slate_failures"].get(did, 0) >= 3:
+                            continue
+                        if now < c["restart_after"].get(did, 0):
+                            continue
                         st = c["dest_statuses"].get(did)
                         if st and st.get("target_url") == spec["url"] and now < st.get("retry_after", 0):
                             continue
@@ -551,6 +644,9 @@ def sync_all_clients():
                         )
             else:
                 # Session completely idle — clear stale live/error statuses
+                c["ever_live_urls"] = set()
+                c["slate_failures"] = {}
+                c["restart_after"] = {}
                 for did in list(c["dest_statuses"].keys()):
                     if c["dest_statuses"][did].get("target_url"):
                         c["dest_statuses"].pop(did, None)
@@ -768,6 +864,19 @@ class RelayHandler(BaseHTTPRequestHandler):
         if not self._authorized(qs):
             return self._json(401, {"ok": False, "error": "Unauthorized"})
         length = int(self.headers.get("Content-Length", 0))
+
+        # Stream-discard upload speedtest endpoint (zero RAM buffering, accurate upload measurement to AWS)
+        if path == "/api/speedtest":
+            remaining = min(max(length, 0), 2 * 1024 * 1024)
+            received = 0
+            while remaining > 0:
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    break
+                received += len(chunk)
+                remaining -= len(chunk)
+            return self._json(200, {"ok": True, "bytes": received})
+
         body = self.rfile.read(length) if length > 0 else b""
 
         if path == "/api/sync-router":
@@ -791,8 +900,15 @@ class RelayHandler(BaseHTTPRequestHandler):
                         c["pauseSlate"] = data["pauseSlate"]
                     if data.get("stopSession"):
                         c["session_was_live"] = False
+                        c["input_is_live"] = False
+                        c["missing_ticks"] = 5
                         c["slate_started_at"] = None
                         c["dest_statuses"] = {}
+                        c["ever_live_urls"] = set()
+                        c["slate_failures"] = {}
+                        c["restart_after"] = {}
+                        for did in list(c["active_processes"].keys()):
+                            stop_worker(c, did)
                     save_state()
                 sync_all_clients()
                 self._json(

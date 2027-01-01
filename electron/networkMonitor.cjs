@@ -1,64 +1,59 @@
 const os = require("os");
 const fs = require("fs");
+const http = require("http");
 const https = require("https");
 const { exec } = require("child_process");
 const EventEmitter = require("events");
 
 /**
- * Lightweight upload probe bound explicitly to a specific local adapter IP
- * (bypasses OS default route so Wi-Fi, LAN, and USB are each measured individually).
+ * Ultra-lightweight (~200-byte) reachability check bound explicitly to a specific
+ * local adapter IP (bypasses OS default route so Wi-Fi, LAN, and USB are each verified
+ * individually with ZERO wasted mobile data). Used strictly to detect READY vs NO INTERNET
+ * while idle — Multi-Streams only displays real live SENDING Mbps while streaming.
  */
-const PROBE_BYTES = 128 * 1024; // 128 KB (~0.125 MB) per probe — fast even on slow links
-const PROBE_BUFFER = Buffer.alloc(PROBE_BYTES, 0x41);
-
-function probeAdapterUploadMbps(localIp) {
+function probeAdapterReachable(localIp, relay = null) {
   return new Promise((resolve) => {
-    const startNs = process.hrtime.bigint();
     let settled = false;
-    const finish = (val) => {
+    const finish = (ok) => {
       if (!settled) {
         settled = true;
-        resolve(val);
+        resolve(Boolean(ok));
       }
     };
 
     try {
-      const req = https.request(
-        {
-          hostname: "speed.cloudflare.com",
-          port: 443,
-          path: "/__up",
-          method: "POST",
-          localAddress: localIp,
-          timeout: 6000,
-          headers: {
-            "Content-Type": "application/octet-stream",
-            "Content-Length": PROBE_BYTES,
-          },
-        },
-        (res) => {
-          res.resume();
-          res.on("end", () => {
-            const elapsedSec = Number(process.hrtime.bigint() - startNs) / 1e9;
-            if (elapsedSec > 0.01) {
-              const mbps = Number(((PROBE_BYTES * 8) / (elapsedSec * 1_000_000)).toFixed(2));
-              finish(mbps);
-            } else {
-              finish(0);
-            }
-          });
-        }
-      );
+      const useRelay = Boolean(relay && relay.host);
+      const client = useRelay ? http : https;
+      const reqOpts = useRelay
+        ? {
+            hostname: relay.host,
+            port: relay.apiPort || 8090,
+            path: "/api/health",
+            method: "GET",
+            localAddress: localIp,
+            timeout: 5000,
+          }
+        : {
+            hostname: "www.gstatic.com",
+            port: 443,
+            path: "/generate_204",
+            method: "HEAD",
+            localAddress: localIp,
+            timeout: 5000,
+          };
 
+      const req = client.request(reqOpts, (res) => {
+        res.resume();
+        finish(Boolean(res.statusCode && res.statusCode < 500));
+      });
       req.on("timeout", () => {
         req.destroy();
-        finish(0);
+        finish(false);
       });
-      req.on("error", () => finish(0));
-      req.write(PROBE_BUFFER);
+      req.on("error", () => finish(false));
       req.end();
     } catch {
-      finish(0);
+      finish(false);
     }
   });
 }
@@ -139,6 +134,7 @@ function isVirtualOrIgnored(name) {
     lower.startsWith("stf") ||
     lower === "ap1" ||
     lower.includes("virtual") ||
+    lower.includes("bluetooth") ||
     lower.includes("wsl") ||
     lower.includes("hyper-v") ||
     lower.includes("tailscale") ||
@@ -276,8 +272,14 @@ class NetworkMonitor extends EventEmitter {
     this.prevTime = Date.now();
     this.usedBytesMap = {};
     this.prevSrtlaBytesMap = {};
-    this.probedMbpsMap = {}; // adapterId -> last measured upload capacity (Mbps)
+    this.reachableMap = {}; // adapterId -> true | false (idle connectivity check)
+    this.probeFailCount = {}; // consecutive failed idle reachability checks per adapter
+    this.lastProbeAt = {}; // timestamp of last idle check per adapter
+    this.customNames = {}; // adapterId -> user-chosen custom label (e.g. "STARLINK", "MTN ALT")
+    this.linkCaps = {}; // adapterId -> optional Mbps cap (null/0 = NO CAP)
+    this.relayConfig = null;
     this.connNamesMap = {};
+    this.readingConnNames = false;
     this.probingSet = new Set();
     this.disabledIds = new Set();
     this.links = [];
@@ -291,13 +293,48 @@ class NetworkMonitor extends EventEmitter {
     this.getStreamStats = fn;
   }
 
+  setRelayConfig(relay) {
+    this.relayConfig = relay || null;
+  }
+
   setDisabledIds(ids) {
     this.disabledIds = new Set(ids || []);
+    for (const l of this.links) {
+      l.enabled = !this.disabledIds.has(l.id);
+      if (!l.enabled) {
+        l.status = "disabled";
+        l.uploadMbps = 0;
+        l.sharePercent = 0;
+      } else if (l.status === "disabled") {
+        l.status = "ready";
+      }
+    }
+    this.poll();
+  }
+
+  setCustomNames(namesMap) {
+    this.customNames = namesMap && typeof namesMap === "object" ? { ...namesMap } : {};
+    for (const l of this.links) {
+      const custom = (this.customNames[l.id] || "").trim();
+      l.displayName = custom || l.defaultDisplayName || l.name;
+    }
+    this.poll();
+  }
+
+  setLinkCaps(capsMap) {
+    this.linkCaps = capsMap && typeof capsMap === "object" ? { ...capsMap } : {};
+    for (const l of this.links) {
+      const raw = Number(this.linkCaps[l.id]);
+      l.capMbps = Number.isFinite(raw) && raw > 0 ? raw : null;
+    }
     this.poll();
   }
 
   resetUsage() {
     this.usedBytesMap = {};
+    for (const l of this.links) {
+      l.usedBytes = 0;
+    }
     this.poll();
   }
 
@@ -305,8 +342,8 @@ class NetworkMonitor extends EventEmitter {
     if (this.timer) return;
     this.poll();
     this.timer = setInterval(() => this.poll(), 1000);
-    // Automatically re-probe each connected adapter every 8 seconds when idle
-    this.probeTimer = setInterval(() => this.probeAllIdleLinks(), 8000);
+    // Lightweight ~200-byte reachability check every 30s while idle (zero data waste)
+    this.probeTimer = setInterval(() => this.probeAllIdleLinks(), 30000);
   }
 
   stop() {
@@ -323,13 +360,22 @@ class NetworkMonitor extends EventEmitter {
   async probeLink(linkId, ip) {
     if (!ip || this.probingSet.has(linkId)) return;
     this.probingSet.add(linkId);
+    this.lastProbeAt[linkId] = Date.now();
     try {
-      const mbps = await probeAdapterUploadMbps(ip);
-      if (mbps > 0) {
-        this.probedMbpsMap[linkId] = mbps;
+      const ok = await probeAdapterReachable(ip, this.relayConfig);
+      if (ok) {
+        this.probeFailCount[linkId] = 0;
+        this.reachableMap[linkId] = true;
+      } else {
+        this.probeFailCount[linkId] = (this.probeFailCount[linkId] || 0) + 1;
+        // Require 2 consecutive failures before showing NO INTERNET while idle
+        if (this.probeFailCount[linkId] >= 2) {
+          this.reachableMap[linkId] = false;
+        }
       }
     } finally {
       this.probingSet.delete(linkId);
+      this.lastProbeAt[linkId] = Date.now();
     }
   }
 
@@ -343,12 +389,27 @@ class NetworkMonitor extends EventEmitter {
     }
   }
 
+  refreshConnectionNames() {
+    if (this.readingConnNames) return;
+    this.readingConnNames = true;
+    readConnectionNamesMap()
+      .then((map) => {
+        if (map && Object.keys(map).length > 0) {
+          this.connNamesMap = map;
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        this.readingConnNames = false;
+      });
+  }
+
   async poll() {
     const now = Date.now();
     const dtSec = Math.max(0.2, (now - this.prevTime) / 1000);
     const txMap = await readTxBytesMap();
     if (this.tickCount % 15 === 0) {
-      this.connNamesMap = await readConnectionNamesMap();
+      this.refreshConnectionNames();
     }
     const osIfaces = os.networkInterfaces();
     const streamStats = this.getStreamStats
@@ -370,16 +431,20 @@ class NetworkMonitor extends EventEmitter {
     for (const [name, addrs] of Object.entries(osIfaces)) {
       if (!addrs || isVirtualOrIgnored(name)) continue;
 
-      const ipv4 = addrs.find((a) => a.family === "IPv4" && !a.internal);
+      const ipv4 = addrs.find(
+        (a) => a.family === "IPv4" && !a.internal && !String(a.address || "").startsWith("169.254.")
+      );
       if (!ipv4) continue;
 
       const cls = classifyInterface(name, this.connNamesMap[name] || "");
-      let displayName = cls.label;
+      let defaultDisplayName = cls.label;
       if (cls.type === "phone_usb" || cls.type === "usb_dongle") {
         usbCounter++;
-        displayName = `${cls.label} ${usbCounter > 1 ? usbCounter : ""}`.trim();
+        defaultDisplayName = `${cls.label} ${usbCounter > 1 ? usbCounter : ""}`.trim();
       }
-      const networkName = this.connNamesMap[name] || displayName;
+      const customLabel = (this.customNames[name] || "").trim();
+      const displayName = customLabel || defaultDisplayName;
+      const networkName = this.connNamesMap[name] || name;
 
       // Measure REAL per-adapter upload speed & bytes from OS TX counters
       const curBytes = txMap[name] ?? 0;
@@ -393,13 +458,18 @@ class NetworkMonitor extends EventEmitter {
       this.prevBytes[name] = curBytes;
 
       const enabled = !this.disabledIds.has(name);
+      const rawCap = Number(this.linkCaps[name]);
+      const capMbps = Number.isFinite(rawCap) && rawCap > 0 ? rawCap : null;
 
-      // Probe available capacity automatically when idle (and re-probe whenever an adapter's IP changes)
+      // Lightweight reachability check when idle (strictly for READY vs NO INTERNET badge)
       if (enabled && !streamStats.isLive) {
         const ipChanged = this.lastIpMap && this.lastIpMap[name] && this.lastIpMap[name] !== ipv4.address;
         if (!this.lastIpMap) this.lastIpMap = {};
         this.lastIpMap[name] = ipv4.address;
-        if (this.probedMbpsMap[name] === undefined || this.probedMbpsMap[name] === 0 || ipChanged) {
+        const lastAt = this.lastProbeAt[name] || 0;
+        const needsInitial = this.reachableMap[name] === undefined && lastAt === 0;
+        const needsQuickVerify = (this.probeFailCount[name] || 0) === 1 && now - lastAt >= 3000;
+        if (needsInitial || needsQuickVerify || ipChanged) {
           this.probeLink(name, ipv4.address);
         }
       }
@@ -427,34 +497,44 @@ class NetworkMonitor extends EventEmitter {
         }
       }
 
+      // Strictly report actual live SENDING Mbps (0.00 when idle, just like StreamVies!)
       const measuredUploadMbps =
-        !enabled
+        !enabled || !streamStats.isLive
           ? 0
-          : streamStats.isLive
-          ? srtlaIpMbps !== null
-            ? srtlaIpMbps
-            : liveLinkMbps
-          : this.probedMbpsMap[name] > 0
-          ? this.probedMbpsMap[name]
-          : this.lastLiveMbpsMap?.[name] || liveLinkMbps;
+          : srtlaIpMbps !== null
+          ? srtlaIpMbps
+          : liveLinkMbps;
 
-      if (enabled && streamStats.isLive && measuredUploadMbps > 0) {
-        if (!this.lastLiveMbpsMap) this.lastLiveMbpsMap = {};
-        this.lastLiveMbpsMap[name] = measuredUploadMbps;
+      const healthySet = new Set(Array.isArray(streamStats.healthyIps) ? streamStats.healthyIps : []);
+      let linkStatus = "ready";
+      if (!enabled) {
+        linkStatus = "disabled";
+      } else if (streamStats.isLive) {
+        // In bonded mode, after 3s handshake grace, mark links that have no AWS SRTLA connection as "dropped" (NO INTERNET)
+        if (streamStats.mode === "bonded" && (streamStats.durationSeconds || 0) >= 3 && !healthySet.has(ipv4.address)) {
+          linkStatus = "dropped";
+        } else {
+          linkStatus = "carrying";
+        }
+      } else if ((this.probeFailCount[name] || 0) >= 2 && this.reachableMap[name] === false) {
+        linkStatus = "dropped";
       }
 
       detected.push({
         id: name,
         name,
         displayName,
+        defaultDisplayName,
         networkName,
         type: cls.type,
         ip: ipv4.address,
         enabled,
-        status: !enabled ? "disabled" : streamStats.isLive ? "carrying" : "ready",
+        status: linkStatus,
         uploadMbps: measuredUploadMbps,
         usedBytes: this.usedBytesMap[usageKey] || 0,
         sharePercent: 0,
+        capMbps,
+        reachable: this.reachableMap[name] ?? null,
       });
     }
 
@@ -463,11 +543,20 @@ class NetworkMonitor extends EventEmitter {
     const enabledLinks = detected.filter((l) => l.enabled);
     const totalMbps = enabledLinks.reduce((sum, l) => sum + l.uploadMbps, 0);
 
-    for (const link of detected) {
-      if (!link.enabled || !streamStats.isLive) {
-        link.sharePercent = 0;
-      } else if (totalMbps > 0.01) {
-        link.sharePercent = Math.round((link.uploadMbps / totalMbps) * 100);
+    // Compute exact carrying percentages normalized to sum to 100% (largest-remainder rounding)
+    if (streamStats.isLive && totalMbps > 0.01) {
+      const activeCarry = detected.filter((l) => l.enabled && l.uploadMbps > 0);
+      if (activeCarry.length > 0) {
+        const rawShares = activeCarry.map((l) => {
+          const exact = (l.uploadMbps / totalMbps) * 100;
+          return { link: l, floor: Math.floor(exact), frac: exact - Math.floor(exact) };
+        });
+        let remainder = 100 - rawShares.reduce((s, r) => s + r.floor, 0);
+        rawShares.sort((a, b) => b.frac - a.frac);
+        for (const r of rawShares) {
+          r.link.sharePercent = r.floor + (remainder > 0 ? 1 : 0);
+          if (remainder > 0) remainder--;
+        }
       }
     }
 
